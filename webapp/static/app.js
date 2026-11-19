@@ -755,6 +755,15 @@ if ($("baseBtn")) {
   // ничего не опрашивая. Поэтому event передаём вручную.
   $("baseBtn").addEventListener("click", (event) => startRun(event, "base"));
 }
+if ($("exportBtn")) {
+  // Выгрузка идёт обычной ссылкой, а не fetch: браузер сам сохранит файл
+  // и покажет прогресс, а большой CSV не нужно держать в памяти страницы.
+  $("exportBtn").addEventListener("click", () => {
+    const query = ($("query").value || "").trim();
+    const url = `/api/export?limit=2000&query=${encodeURIComponent(query)}`;
+    window.open(url, "_blank");
+  });
+}
 $("dClose").addEventListener("click", closeDrawer);
 $("overlay").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => {

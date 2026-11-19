@@ -17,8 +17,11 @@ ROOT = BASE.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(ROOT))
 
+import csv
+import io
+
 from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -130,6 +133,45 @@ class VerdictRequest(BaseModel):
     verdict: str
     person_name: str = ""
     company: str = ""
+
+
+@app.get("/api/export")
+def export_base(query: str = "", limit: int = 500, format: str = "csv"):
+    """База ЛПР по запросу: строка — человек, колонки — каналы.
+
+    Это тот самый ответ, ради которого всё делается: «дай базу по нише».
+    `format=json` — для интерфейса, `csv` — то, что уходит клиенту.
+    """
+    limit = max(1, min(limit, 5000))
+    rows = store.export_rows(query=query, limit=limit)
+
+    if format == "json":
+        return {
+            "rows": rows,
+            "columns": [{"key": key, "title": title} for key, title in store.EXPORT_COLUMNS],
+            "stats": {
+                "rows": len(rows),
+                "with_person": sum(1 for r in rows if r["person"]),
+                "with_telegram": sum(1 for r in rows if r["telegram"]),
+                "with_email": sum(1 for r in rows if r["email"]),
+                "with_socials": sum(1 for r in rows if r["socials"]),
+            },
+        }
+
+    buffer = io.StringIO()
+    # BOM нужен Excel: без него кириллица открывается кракозябрами.
+    buffer.write("\ufeff")
+    writer = csv.writer(buffer, delimiter=";")
+    writer.writerow([title for _, title in store.EXPORT_COLUMNS])
+    for row in rows:
+        writer.writerow([row.get(key, "") for key, _ in store.EXPORT_COLUMNS])
+
+    name = f"base-{query.strip().replace(' ', '-')[:40] or 'all'}.csv"
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
 
 
 @app.post("/api/verdicts")

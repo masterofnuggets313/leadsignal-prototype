@@ -280,6 +280,64 @@ class Tool:
         return {"name": self.name, "description": self.description, "params": self.params}
 
 
+_EMAIL_RE = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", re.I)
+_BAD_EMAIL_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
+
+
+def _page_contacts(html: str) -> list[str]:
+    """Контакты, которые есть только в разметке: `mailto:`, `tel:`, `t.me/`.
+
+    В тексте страницы их не видно — адрес почты живёт в атрибуте ссылки.
+    Без этого шага агент читает страницу с командой и не замечает, что под
+    каждой фамилией стоит готовая почта.
+    """
+    found: list[str] = []
+
+    for email in sorted(set(_EMAIL_RE.findall(html or ""))):
+        low = email.lower()
+        if low.endswith(_BAD_EMAIL_SUFFIX) or low.startswith(("u003", "2x")):
+            continue
+        found.append(f"email: {low}")
+
+    for tel in sorted(set(re.findall(r"tel:([+0-9()\-\s]{7,})", html or ""))):
+        digits = re.sub(r"\D", "", tel)
+        if len(digits) >= 10:
+            found.append(f"телефон: {tel.strip()}")
+
+    for handle in sorted(set(re.findall(r"t\.me/([A-Za-z0-9_]{4,32})", html or ""))):
+        found.append(f"telegram: @{handle}")
+
+    return found
+
+
+def _page_links(html: str, base_url: str, limit: int = 15) -> list[dict]:
+    """Внутренние ссылки страницы: по ним агент идёт дальше.
+
+    Без них агент угадывает адреса (`/team`, `/about`) вслепую. Со ссылками
+    он видит навигацию сайта — то же, что видит человек.
+    """
+    from urllib.parse import urljoin, urlparse
+
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html or "", "html.parser")
+    host = urlparse(base_url).netloc
+    out: list[dict] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
+        if href.startswith(("mailto:", "tel:", "#", "javascript:")):
+            continue
+        full = urljoin(base_url, href)
+        if urlparse(full).netloc != host or full in seen:
+            continue
+        seen.add(full)
+        out.append({"url": full, "title": anchor.get_text(" ", strip=True)[:60]})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def tool_fetch(url: str) -> dict:
     """Обычный GET. Дёшево. Не отдаёт ничего — значит нужен render."""
     from .sources import fetch
@@ -304,8 +362,11 @@ def tool_fetch(url: str) -> dict:
             "url": url,
             "text": text[:600],
         }
+    contacts = _page_contacts(page.text)
+    if contacts:
+        text = text + "\n\n--- контакты в разметке страницы ---\n" + "\n".join(contacts)
     return {"ok": True, "note": f"{page.status_code}, {len(page.text)} символов", "url": url,
-            "text": text}
+            "text": text, "links": _page_links(page.text, url)}
 
 
 def tool_render(url: str) -> dict:
@@ -697,6 +758,13 @@ def validate_findings(final: Any, ledger: Ledger) -> tuple[bool, str]:
     if verdict == "no" and not person:
         return True, ""
 
+    # Итог без утверждений проверять не на чем: «не нашёл» и «сайт не
+    # открылся» — это отсутствие находки, а не находка. Требовать ссылку
+    # здесь значило бы заставлять модель выдумать страницу, чтобы отчитаться
+    # о неудаче.
+    if not person and not channel:
+        return True, ""
+
     source_url = (final.get("source_url") or "").strip()
     if not source_url:
         return False, "нет source_url"
@@ -724,6 +792,111 @@ def validate_findings(final: Any, ledger: Ledger) -> tuple[bool, str]:
 # --------------------------------------------------------------------------
 # Цикл
 # --------------------------------------------------------------------------
+
+
+def ledger_dump(ledger: Ledger) -> list[dict]:
+    """Журнал → JSON-совместимый вид. Нужен, чтобы сеанс можно было прервать.
+
+    Без этого цикл живёт только внутри процесса: упал — начинай заново,
+    и вместе с ним сгорел бюджет.
+    """
+    return [
+        {
+            "n": s.n,
+            "tool": s.tool,
+            "args": s.args,
+            "ok": s.ok,
+            "note": s.note,
+            "url": s.url,
+            "text": s.text,
+            "links": s.links,
+            "seconds": round(s.seconds, 2),
+        }
+        for s in ledger.steps
+    ]
+
+
+def ledger_load(steps: list[dict]) -> Ledger:
+    """Журнал из JSON. Восстанавливает и текст страниц, и список доказательств."""
+    ledger = Ledger()
+    for item in steps or []:
+        ledger.add(
+            Step(
+                n=int(item.get("n", 0)),
+                tool=str(item.get("tool", "")),
+                args=item.get("args", {}) or {},
+                ok=bool(item.get("ok")),
+                note=str(item.get("note", "")),
+                url=str(item.get("url", "")),
+                text=str(item.get("text", "")),
+                links=item.get("links", []) or [],
+                seconds=float(item.get("seconds", 0.0)),
+            )
+        )
+    return ledger
+
+
+def execute_step(ledger: Ledger, tools: dict[str, Tool], budget: Budget, action: dict) -> Step:
+    """Выполнить один ход с охранниками. Единственная точка исполнения.
+
+    Живёт отдельно от `Agent`, потому что ход делает не только цикл: ручной
+    драйвер (`agent_driver.py`) выполняет те же ходы, когда модели нет.
+    Если бы проверки жили в двух местах, они бы разошлись — и однажды агент
+    пошёл бы туда, куда ручному режиму нельзя.
+    """
+    name = action.get("tool", "")
+    args = action.get("args", {}) or {}
+    n = len(ledger.steps) + 1
+
+    def note(step: Step) -> Step:
+        ledger.add(step)
+        return step
+
+    tool = tools.get(name)
+    if tool is None:
+        budget.spend("_step")
+        return note(Step(n, "unknown", {"tool": name}, False, f"инструмента {name!r} нет в меню"))
+
+    allowed, reason = budget.allow(name)
+    if not allowed:
+        budget.spend("_step")
+        return note(Step(n, name, args, False, reason))
+
+    # Адрес выбирает модель — значит проверяем его до запроса.
+    target = args.get("url", "")
+    if target:
+        ok, why = check_url(target)
+        if not ok:
+            budget.spend(name)
+            return note(Step(n, name, args, False, f"адрес отклонён: {why}"))
+        if ledger.seen(target):
+            budget.spend(name)
+            return note(Step(n, name, args, False, MAX_REDIRECT_NOTE, url=target))
+
+    started = time.monotonic()
+    try:
+        result = tool.run(**args)
+    except TypeError as exc:
+        return note(Step(n, name, args, False, f"неверные аргументы: {exc}"))
+    except Exception as exc:  # noqa: BLE001 — инструмент не должен ронять прогон
+        log.info("%s упал: %s", name, exc)
+        return note(Step(n, name, args, False, f"инструмент упал: {type(exc).__name__}"))
+    finally:
+        budget.spend(name)
+
+    return note(
+        Step(
+            n=n,
+            tool=name,
+            args=args,
+            ok=bool(result.get("ok")),
+            note=str(result.get("note", "")),
+            url=str(result.get("url", "")),
+            text=str(result.get("text", "")),
+            links=result.get("links", []) or [],
+            seconds=time.monotonic() - started,
+        )
+    )
 
 
 class Agent:
@@ -773,67 +946,7 @@ class Agent:
         }
 
     def _do(self, action: dict) -> Step:
-        name = action.get("tool", "")
-        args = action.get("args", {}) or {}
-        n = len(self.ledger.steps) + 1
-        tool = self.tools.get(name)
-        if tool is None:
-            self.budget.spend("_step")
-            return self._note(
-                Step(n, "unknown", {"tool": name}, False, f"инструмента {name!r} нет в меню")
-            )
-
-        allowed, reason = self.budget.allow(name)
-        if not allowed:
-            self.budget.spend("_step")
-            return self._note(Step(n, name, args, False, reason))
-
-        # Адрес выбирает модель — значит проверяем его до запроса.
-        target = args.get("url", "")
-        if target:
-            ok, why = check_url(target)
-            if not ok:
-                self.budget.spend(name)
-                return self._note(Step(n, name, args, False, f"адрес отклонён: {why}"))
-            if self.ledger.seen(target):
-                self.budget.spend(name)
-                return self._note(Step(n, name, args, False, MAX_REDIRECT_NOTE, url=target))
-
-        started = time.monotonic()
-        try:
-            result = tool.run(**args)
-        except TypeError as exc:
-            return self._note(Step(n, name, args, False, f"неверные аргументы: {exc}"))
-        except Exception as exc:  # noqa: BLE001 — инструмент не должен ронять прогон
-            log.info("%s упал: %s", name, exc)
-            return self._note(
-                Step(n, name, args, False, f"инструмент упал: {type(exc).__name__}")
-            )
-        finally:
-            self.budget.spend(name)
-
-        return self._note(
-            Step(
-                n=n,
-                tool=name,
-                args=args,
-                ok=bool(result.get("ok")),
-                note=str(result.get("note", "")),
-                url=str(result.get("url", "")),
-                text=str(result.get("text", "")),
-                links=result.get("links", []) or [],
-                seconds=time.monotonic() - started,
-            )
-        )
-
-    def _note(self, step: Step) -> Step:
-        """Записать ход в журнал — включая отказы.
-
-        Отказ обязан быть в журнале: он уходит в контекст модели, иначе она
-        повторит запрещённый ход, не увидев, что он уже был отклонён.
-        """
-        self.ledger.add(step)
-        return step
+        return execute_step(self.ledger, self.tools, self.budget, action)
 
     def _finish(self, state: dict, final: dict | None, stop_reason: str) -> dict:
         checked, error = (True, "")

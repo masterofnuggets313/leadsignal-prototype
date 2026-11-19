@@ -920,10 +920,7 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
-            "       r.created_at,"
-            "       (SELECT COUNT(*) FROM people p WHERE p.company_id = c.id) AS people,"
-            "       (SELECT COUNT(*) FROM channels ch JOIN people p ON ch.person_id = p.id"
-            "          WHERE p.company_id = c.id AND ch.is_valid = 1 AND ch.guessed = 0) AS contacts"
+            "       r.created_at"
             " FROM companies c JOIN runs r ON c.run_id = r.id"
             " WHERE r.status = 'done' AND c.domain <> ''"
             # Оставляем только самый свежий снимок каждого домена.
@@ -938,16 +935,241 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
             (fetch,),
         ).fetchall()
 
+        # Считаем по домену, а не по снимку. Иначе прогон, который ничего не
+        # нашёл, прячет всё, что было найдено раньше, — и база перестаёт
+        # накапливаться. И контакты компании (телеграм и почта отдела) тоже
+        # считаются: это рабочая точка входа, даже когда ЛПР не найден.
+        people_count = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT lower(c.domain), COUNT(DISTINCT p.id) FROM people p"
+                " JOIN companies c ON p.company_id = c.id"
+                " WHERE c.domain <> '' GROUP BY lower(c.domain)"
+            )
+        }
+        contact_count = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT lower(c.domain), COUNT(*) FROM channels ch"
+                " JOIN people p ON ch.person_id = p.id"
+                " JOIN companies c ON p.company_id = c.id"
+                " WHERE ch.is_valid = 1 AND ch.guessed = 0 AND c.domain <> ''"
+                " GROUP BY lower(c.domain)"
+            )
+        }
+        company_contact_count = {
+            row[0]: row[1]
+            for row in conn.execute(
+                "SELECT lower(c.domain), COUNT(*) FROM company_channels cc"
+                " JOIN companies c ON cc.company_id = c.id"
+                " WHERE cc.is_valid = 1 AND c.domain <> '' GROUP BY lower(c.domain)"
+            )
+        }
+
     out: list[dict] = []
     for row in rows:
-        if not row["people"] and not row["contacts"]:
+        domain = (row["domain"] or "").lower()
+        people = people_count.get(domain, 0)
+        contacts = contact_count.get(domain, 0)
+        company_contacts = company_contact_count.get(domain, 0)
+        # Пустая карточка — след таймаута, а не лид. Но пустой последний
+        # снимок при непустой истории — это лид, который уже нашли.
+        if not people and not contacts and not company_contacts:
             continue
         if not _row_matches(row, tokens):
             continue
         item = dict(row)
+        item["people"] = people
+        item["contacts"] = contacts
+        item["company_contacts"] = company_contacts
         item["age_days"] = round(_age_days(row["created_at"]), 2)
         item["age_text"] = _age_text(row["created_at"])
         out.append(item)
         if len(out) >= limit:
             break
     return out
+
+
+# Порядок предпочтения каналов: сначала то, что реально читают.
+_CHANNEL_ORDER = ["telegram", "email", "vk", "github", "habr", "tenchat",
+                  "linkedin", "x", "ok", "dzen", "site"]
+
+
+def export_rows(query: str = "", limit: int = 500) -> list[dict]:
+    """База ЛПР в виде таблицы: строка — человек, колонки — каналы.
+
+    Зачем отдельно от `list_base_companies`. Тот запрос отвечает «что у нас
+    есть» — компаниями и счётчиками. Клиенту нужен другой ответ: кому писать,
+    куда писать и чем это подтверждено. Один человек — одна строка, потому что
+    именно в таком виде это уходит в рассылку и в CRM.
+
+    Компания без людей, но с контактами (почта отдела продаж, телеграм
+    компании) остаётся в выгрузке одной строкой с пустым ФИО: это не ЛПР, но
+    это работающая точка входа, и терять её нельзя.
+    """
+    companies = list_base_companies(limit=limit, query=query)
+    if not companies:
+        return []
+
+    # Люди и каналы собираются со ВСЕХ снимков домена, а не только с последнего.
+    # Иначе база не накапливается: прогон, который ничего не нашёл, стирает
+    # найденное раньше. Проверено на данных — `veneziastone.com` терял
+    # «Воронин Сергей Константинович» именно так.
+    domains = sorted({c["domain"].lower() for c in companies if c["domain"]})
+    marks = ",".join("?" * len(domains))
+    with connect() as conn:
+        family = conn.execute(
+            f"SELECT id, lower(domain) AS d FROM companies WHERE lower(domain) IN ({marks})",
+            domains,
+        ).fetchall()
+        ids = [row["id"] for row in family]
+        people = conn.execute(
+            f"SELECT * FROM people WHERE company_id IN ({','.join('?' * len(ids))})"
+            " ORDER BY score DESC, id DESC", ids,
+        ).fetchall()
+        channels = conn.execute(
+            "SELECT ch.*, p.company_id FROM channels ch JOIN people p ON ch.person_id = p.id"
+            f" WHERE p.company_id IN ({','.join('?' * len(ids))})"
+            " ORDER BY ch.is_valid DESC, ch.strength DESC", ids,
+        ).fetchall()
+        company_channels = conn.execute(
+            "SELECT * FROM company_channels"
+            f" WHERE company_id IN ({','.join('?' * len(ids))})"
+            " ORDER BY is_valid DESC, strength DESC", ids,
+        ).fetchall()
+        statuses = conn.execute(
+            f"SELECT company_id, value FROM statuses WHERE company_id IN ({','.join('?' * len(ids))})",
+            ids,
+        ).fetchall()
+
+    by_person: dict[int, list] = {}
+    for channel in channels:
+        by_person.setdefault(channel["person_id"], []).append(channel)
+    status_map = {row["company_id"]: row["value"] for row in statuses}
+    domain_of = {row["id"]: row["d"] for row in family}
+
+    # Каналы компании — объединение по всем снимкам: контакт, найденный
+    # в прошлом прогоне, не перестаёт существовать.
+    company_channels_by_domain: dict[str, list] = {}
+    seen_channels: set[tuple] = set()
+    for channel in company_channels:
+        domain = domain_of.get(channel["company_id"], "")
+        key = (domain, channel["kind"], channel["value"].lower())
+        if key in seen_channels:
+            continue
+        seen_channels.add(key)
+        company_channels_by_domain.setdefault(domain, []).append(channel)
+
+    # Один человек на домен: копии из разных прогонов схлопываются по ФИО,
+    # побеждает запись с большим score (список уже отсортирован).
+    people_by_domain: dict[str, list] = {}
+    seen_people: set[tuple] = set()
+    for person in people:
+        domain = domain_of.get(person["company_id"], "")
+        key = (domain, (person["full_name"] or "").strip().lower())
+        if key in seen_people:
+            continue
+        seen_people.add(key)
+        people_by_domain.setdefault(domain, []).append(person)
+
+    def split(channel_rows) -> tuple[dict[str, str], list[str]]:
+        """Разложить каналы по видам. Гипотезы по шаблону — отдельно."""
+        kinds: dict[str, list[str]] = {}
+        guessed: list[str] = []
+        for channel in channel_rows:
+            # У каналов компании колонки `guessed` нет: гипотеза по шаблону
+            # бывает только у персонального адреса.
+            if channel["guessed"] if "guessed" in channel.keys() else False:
+                guessed.append(f"{channel['kind']}:{channel['value']}")
+                continue
+            kinds.setdefault(channel["kind"], []).append(channel["value"])
+        ordered = {}
+        for kind in _CHANNEL_ORDER:
+            if kind in kinds:
+                ordered[kind] = "; ".join(dict.fromkeys(kinds.pop(kind)))
+        for kind, values in kinds.items():
+            ordered[kind] = "; ".join(dict.fromkeys(values))
+        return ordered, guessed
+
+    rows: list[dict] = []
+    for company in companies:
+        domain = company["domain"].lower()
+        found = people_by_domain.get(domain, [])
+        company_kinds, _ = split(company_channels_by_domain.get(domain, []))
+        if not found:
+            rows.append(
+                {
+                    "company": company["name"],
+                    "domain": company["domain"],
+                    "industry": company.get("industry", ""),
+                    "person": "",
+                    "role": "",
+                    "role_class": "",
+                    "score": "",
+                    "verdict": "",
+                    "telegram": company_kinds.get("telegram", ""),
+                    "email": company_kinds.get("email", ""),
+                    "socials": "; ".join(
+                        f"{kind}:{value}" for kind, value in company_kinds.items()
+                        if kind not in {"telegram", "email"}
+                    ),
+                    "other_channels": "",
+                    "company_contacts": "; ".join(
+                        f"{kind}:{value}" for kind, value in company_kinds.items()
+                    ),
+                    "evidence": "",
+                    "status": status_map.get(company["id"], ""),
+                    "checked_at": company.get("age_text", ""),
+                    "note": "контакты компании, персональный ЛПР не найден",
+                }
+            )
+            continue
+
+        for person in found:
+            kinds, guessed = split(by_person.get(person["id"], []))
+            socials = [f"{kind}:{value}" for kind, value in kinds.items()
+                       if kind not in {"telegram", "email"}]
+            rows.append(
+                {
+                    "company": company["name"],
+                    "domain": company["domain"],
+                    "industry": company.get("industry", ""),
+                    "person": person["full_name"],
+                    "role": person["role"],
+                    "role_class": person["role_class"],
+                    "score": person["score"],
+                    "verdict": person["verdict"],
+                    "telegram": kinds.get("telegram", ""),
+                    "email": kinds.get("email", ""),
+                    "socials": "; ".join(socials),
+                    "other_channels": "; ".join(guessed),
+                    "company_contacts": "; ".join(
+                        f"{kind}:{value}" for kind, value in company_kinds.items()
+                    ),
+                    "evidence": "",
+                    "status": status_map.get(company["id"], ""),
+                    "checked_at": company.get("age_text", ""),
+                    "note": person["reasons"] or "",
+                }
+            )
+    return rows
+
+
+EXPORT_COLUMNS = [
+    ("company", "Компания"),
+    ("domain", "Домен"),
+    ("industry", "Отрасль"),
+    ("person", "ФИО"),
+    ("role", "Должность"),
+    ("role_class", "Класс роли"),
+    ("score", "Score"),
+    ("verdict", "Вердикт"),
+    ("telegram", "Telegram"),
+    ("email", "Email"),
+    ("socials", "Соцсети"),
+    ("other_channels", "Каналы-гипотезы"),
+    ("company_contacts", "Контакты компании"),
+    ("status", "Метка"),
+    ("checked_at", "Проверено"),
+    ("note", "Основание"),
+]
