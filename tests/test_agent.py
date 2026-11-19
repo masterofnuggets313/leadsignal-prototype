@@ -107,6 +107,20 @@ def main() -> int:
     ok, err = ag.validate_findings(unopened, ledger)
     checks.append(("нераскрытая страница отклонена", not ok and "не открывалась" in err))
 
+    # Ссылка на открытую, но не ту страницу: контакт есть в журнале, но не там,
+    # куда указывает source_url. Раньше это проходило — проверка была мёртвой.
+    ledger.add(ag.Step(2, "fetch", {"url": "https://acme.ru/contacts"}, True,
+                       url="https://acme.ru/contacts",
+                       text="Отдел продаж: sales@acme.ru, телефон +7 495 000-00-00"))
+    misattributed = dict(good, source_url="https://acme.ru/contacts")
+    ok, err = ag.validate_findings(misattributed, ledger)
+    checks.append(("контакт приписан не той странице — отклонён",
+                   not ok and "найден на" in err))
+
+    right_page = dict(good, source_url="https://acme.ru/team")
+    ok, err = ag.validate_findings(right_page, ledger)
+    checks.append(("контакт со своей страницы — принят", ok))
+
     ghost = dict(good, person={"full_name": "Мария Сидорова", "role": "директор"})
     ok, err = ag.validate_findings(ghost, ledger)
     checks.append(("выдуманный человек отклонён", not ok and "не встречается" in err))

@@ -81,16 +81,20 @@ def is_generic_email(value: str) -> bool:
 
 
 def http_get(url: str, timeout: int = 12) -> requests.Response | None:
-    try:
-        return requests.get(
-            url,
-            timeout=timeout,
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "ru,en;q=0.8"},
-            allow_redirects=True,
-        )
-    except requests.RequestException as exc:
-        log.warning("GET %s failed: %s", url, exc)
-        return None
+    """GET с проверкой адреса на каждом редиректе.
+
+    Раньше здесь стоял обычный `requests.get(..., allow_redirects=True)`:
+    публичный адрес мог отдать `302 → http://127.0.0.1:8000/`, и проверка
+    начального URL ничего бы не дала. Разворачивание вручную стоит одного
+    лишнего запроса на хоп и закрывает этот путь.
+    """
+    from .netguard import safe_get
+
+    return safe_get(
+        url,
+        timeout=timeout,
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "ru,en;q=0.8"},
+    )
 
 
 def _decode(resp: requests.Response) -> str:

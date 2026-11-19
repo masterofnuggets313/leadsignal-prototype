@@ -135,6 +135,18 @@ class Pipeline:
             resolution.reasons.append(self.search_note)
         return resolution
 
+    @staticmethod
+    def _userbot_ready(module) -> tuple[bool, str]:
+        """Готов ли userbot: удалённый адрес или локальная сессия.
+
+        Удалённый режим не требует Telethon на этой машине — там работает
+        отдельный процесс, и проверять локальный пакет бессмысленно. Локальный
+        требует и пакет, и файл сессии, и сеть до дата-центров.
+        """
+        if module.remote_command():
+            return True, "удалённый userbot"
+        return module.available()
+
     def _enrich_with_userbot(self, people: list[Person], company: Company) -> None:
         """Найти личный Telegram по ФИО через userbot.
 
@@ -152,12 +164,10 @@ class Pipeline:
 
         if not self.cfg["sources"].get("userbot", True):
             return
-        # Удалённый режим не требует локальной сессии: поиск идёт там, где
-        # Telegram доступен, а сбор — там, где виден hh.
-        if not telegram_userbot.remote_command():
-            ready, _reason = telegram_userbot.available()
-            if not ready:
-                return
+        ready, reason = self._userbot_ready(telegram_userbot)
+        if not ready:
+            log.info("поиск по ФИО пропущен: %s", reason)
+            return
 
         domain = domain_for(company)
         targets = [p for p in people if not any(c.kind == "telegram" for c in p.channels)]
@@ -511,11 +521,26 @@ class Pipeline:
         # Мобильные с сайта → аккаунт Telegram. Номер уникален, поэтому это
         # самый точный контакт, доступный без лицензированных данных: ФИО
         # даёт однофамильцев, а номер — конкретного человека.
+        #
+        # Проверка готовности обязательна. Раньше здесь стоял только флаг из
+        # конфига, а `resolve_phones` внутри импортирует Telethon: без
+        # установленного пакета ModuleNotFoundError вылетал наружу и ронял
+        # обработку компании целиком — вместе с уже собранным сайтом.
         phone_items = list(self.website.company_phones.items())[:5]
         if phone_items and self.cfg["sources"].get("userbot", True):
             from . import telegram_userbot
 
-            resolved_phones = telegram_userbot.resolve_phones([num for num, _ in phone_items])
+            ready, why = self._userbot_ready(telegram_userbot)
+            resolved_phones: dict = {}
+            if not ready:
+                log.info("проверка номеров пропущена: %s", why)
+            else:
+                try:
+                    resolved_phones = telegram_userbot.resolve_phones(
+                        [num for num, _ in phone_items]
+                    )
+                except Exception as exc:  # noqa: BLE001 — каналы важнее телефонов
+                    log.warning("проверка номеров не удалась: %s", exc)
             for number, info in resolved_phones.items():
                 if not info:
                     continue

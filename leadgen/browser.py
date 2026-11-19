@@ -90,6 +90,16 @@ def render(url: str, timeout_ms: int = 20000, wait_ms: int = 8000) -> str | None
         page = _state["context"].new_page()
         page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
 
+        # Браузер ходит по редиректам сам, поэтому проверять надо не тот адрес,
+        # что дали, а тот, где оказались. Иначе `302 → http://127.0.0.1:8000/`
+        # отрисуется и вернётся как обычная страница.
+        from .netguard import check_url
+
+        allowed, why = check_url(page.url)
+        if not allowed:
+            log.warning("render остановлен на %s: %s", page.url[:80], why)
+            return None
+
         deadline = wait_ms
         while deadline > 0:
             try:

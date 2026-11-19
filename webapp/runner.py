@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -28,6 +29,14 @@ from leadgen.companies import load_list  # noqa: E402
 from leadgen.verdicts import apply_to_resolution  # noqa: E402
 from leadgen.pipeline import Pipeline, load_config  # noqa: E402
 from leadgen.models import Company  # noqa: E402
+
+# Один прогон за раз: браузер общий на процесс, а Playwright синхронного API
+# привязан к потоку, который его создал. Подробности — в start_in_background.
+_RUN_LOCK = threading.Lock()
+
+
+class RunBusy(RuntimeError):
+    """Прогон уже идёт. Второй запуск отклоняется, а не ломает первый."""
 
 from store import (  # noqa: E402
     add_company,
@@ -245,15 +254,38 @@ def collect(
 
 
 def start_in_background(**kwargs) -> int:
-    """Создаёт прогон и запускает его в отдельном потоке."""
-    import threading
+    """Создаёт прогон и запускает его в отдельном потоке.
 
-    run_id = create_run(
-        kwargs["query"],
-        kwargs.get("area", "msk"),
-        kwargs.get("pages", 3),
-        kwargs.get("min_strength", "warm"),
-    )
-    thread = threading.Thread(target=collect, kwargs={"run_id": run_id, **kwargs}, daemon=True)
+    Второй одновременный прогон запрещён, и это не осторожность. Браузер один
+    на процесс (`leadgen/browser.py` держит его в модульном состоянии), а
+    `collect` закрывает его в `finally`. Два прогона внахлёст означают, что
+    завершившийся первым гасит браузер под работающим вторым — тот получает
+    `Target closed` на середине разбора. Плюс Playwright синхронного API
+    привязан к потоку, который его создал.
+
+    Поэтому: один прогон за раз. Второй запрос получает отказ с понятным
+    текстом, а не тихо ломает первый.
+    """
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise RunBusy("прогон уже идёт: дождитесь завершения или откройте выдачу из базы")
+
+    try:
+        run_id = create_run(
+            kwargs["query"],
+            kwargs.get("area", "msk"),
+            kwargs.get("pages", 3),
+            kwargs.get("min_strength", "warm"),
+        )
+    except Exception:
+        _RUN_LOCK.release()
+        raise
+
+    def _wrapped() -> None:
+        try:
+            collect(run_id=run_id, **kwargs)
+        finally:
+            _RUN_LOCK.release()
+
+    thread = threading.Thread(target=_wrapped, daemon=True)
     thread.start()
     return run_id

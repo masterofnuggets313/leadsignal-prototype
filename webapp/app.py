@@ -91,14 +91,19 @@ def leads(run_id: int) -> list[dict]:
 
 @app.post("/api/runs")
 def start_run(payload: RunRequest) -> dict:
-    run_id = runner.start_in_background(
-        query=payload.query,
-        area=payload.area,
-        pages=payload.pages,
-        min_strength=payload.min_strength,
-        limit=payload.limit,
-        mode=payload.mode,
-    )
+    try:
+        run_id = runner.start_in_background(
+            query=payload.query,
+            area=payload.area,
+            pages=payload.pages,
+            min_strength=payload.min_strength,
+            limit=payload.limit,
+            mode=payload.mode,
+        )
+    except runner.RunBusy as exc:
+        # 409, а не 500: это не сбой, а занятость. Клиент должен увидеть
+        # причину, а не «внутренняя ошибка сервера».
+        raise HTTPException(409, str(exc)) from exc
     return {"run_id": run_id}
 
 

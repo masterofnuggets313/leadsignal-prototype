@@ -33,17 +33,14 @@
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
-from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
@@ -60,63 +57,10 @@ MAX_REDIRECT_NOTE = "повторное скачивание запрещено,
 # Сеть: что агенту можно
 # --------------------------------------------------------------------------
 
-_dns_cache: dict[str, tuple[bool, str]] = {}
-
-
-def check_url(url: str) -> tuple[bool, str]:
-    """Можно ли агенту идти по этому адресу. Возвращает (можно, причина отказа).
-
-    Проверяется не строка, а то, куда она ведёт: имя резолвится, и каждый
-    полученный адрес проверяется на приватность. Иначе `http://internal.corp`
-    или `http://127.0.0.1:8000` пройдут по виду и попадут внутрь периметра.
-    """
-    parsed = urlparse((url or "").strip())
-    if parsed.scheme not in ("http", "https"):
-        return False, "только http/https"
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return False, "в адресе нет хоста"
-    if "@" in parsed.netloc:
-        return False, "учётные данные в адресе запрещены"
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return False, "локальный хост"
-
-    # Голый IP проверяем сразу, без DNS.
-    try:
-        ip = ipaddress.ip_address(host)
-        return (False, f"внутренний адрес {ip}") if _private(ip) else (True, "")
-    except ValueError:
-        pass
-
-    cached = _dns_cache.get(host)
-    if cached is None:
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except socket.gaierror:
-            return False, "хост не резолвится"
-        bad = ""
-        for info in infos:
-            try:
-                ip = ipaddress.ip_address(info[4][0])
-            except ValueError:
-                continue
-            if _private(ip):
-                bad = f"ведёт на внутренний адрес {ip}"
-                break
-        cached = (not bad, bad)
-        _dns_cache[host] = cached
-    return cached
-
-
-def _private(ip: ipaddress._BaseAddress) -> bool:
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    )
+# Проверка адреса живёт в `netguard`, потому что в сеть ходит не только агент:
+# тот же `http_get` используют краулер сайтов и проверка почт. Здесь — только
+# реэкспорт, чтобы у агента была одна точка вызова.
+from .netguard import check_url  # noqa: E402,F401  (реэкспорт для тестов и драйвера)
 
 
 # --------------------------------------------------------------------------
@@ -776,8 +720,14 @@ def validate_findings(final: Any, ledger: Ledger) -> tuple[bool, str]:
         where = ledger.contains(value)
         if where is None:
             return False, f"канал {value!r} не встречается ни в одной скачанной странице"
-        if source_url != where and not ledger.seen(where):
-            return False, "источник канала не из журнала"
+        # Ссылка обязана указывать именно на ту страницу, где контакт виден.
+        # Раньше здесь стояло `not ledger.seen(where)`, а `where` всегда берётся
+        # из журнала — условие было мёртвым, и модель могла сослаться на одну
+        # страницу, а контакт взять с другой.
+        if source_url != where:
+            return False, (
+                f"канал {value!r} найден на {where}, а в source_url указан {source_url}"
+            )
 
     if isinstance(person, dict) and person.get("full_name"):
         name = str(person["full_name"]).strip()
