@@ -84,29 +84,40 @@ def channel_breakdown() -> dict:
             " GROUP BY kind, is_valid"
         ).fetchall()
 
-    confirmed = hypothesis = unconfirmed = 0
+    confirmed = hypothesis = unconfirmed = probable = 0
     by_kind: dict[str, dict[str, int]] = {}
     by_source: dict[str, dict[str, int]] = {}
 
     for kind, source, guessed, is_valid, strength, count in rows:
+        # Границы классов совпадают с contact_status: «подтверждён» — это
+        # strength >= 2, то есть проверка вернула «да», а не «может быть».
+        # Раньше здесь стояло `is_valid and strength >= 1`, и каналы, у которых
+        # совпало только ФИО (strength 1), попадали в «подтверждённые».
+        # Именно из-за этого в базе числилось 6 подтверждённых контактов,
+        # которых на самом деле не подтверждал никто.
         if guessed:
             cls = "hypothesis"
             hypothesis += count
-        elif is_valid and strength >= 1:
+        elif is_valid and strength >= 2:
             cls = "confirmed"
             confirmed += count
+        elif is_valid and strength == 1:
+            cls = "probable"
+            probable += count
         else:
             cls = "unconfirmed"
             unconfirmed += count
-        by_kind.setdefault(kind, {"confirmed": 0, "hypothesis": 0, "unconfirmed": 0})[cls] += count
-        by_source.setdefault(source or "?", {"confirmed": 0, "hypothesis": 0,
-                                             "unconfirmed": 0})[cls] += count
+        by_kind.setdefault(kind, {"confirmed": 0, "probable": 0, "hypothesis": 0,
+                                  "unconfirmed": 0})[cls] += count
+        by_source.setdefault(source or "?", {"confirmed": 0, "probable": 0,
+                                             "hypothesis": 0, "unconfirmed": 0})[cls] += count
 
     return {
         "confirmed": confirmed,
+        "probable": probable,
         "hypothesis": hypothesis,
         "unconfirmed": unconfirmed,
-        "total": confirmed + hypothesis + unconfirmed,
+        "total": confirmed + probable + hypothesis + unconfirmed,
         "by_kind": by_kind,
         "by_source": by_source,
         "company_channels": [
@@ -125,9 +136,18 @@ def base_report() -> int:
         return 1
 
     stats = channel_breakdown()
-    fresh = [c for c in companies if c["age_days"] <= ttl]
     with_person = [c for c in companies if c["people"]]
     with_contact = [c for c in companies if c["contacts"]]
+    # Свежесть считается по дате контакта, а не по дате прогона. Раньше здесь
+    # стоял `age_days` строки прогона, и метрика всегда выходила 100% — она
+    # измеряла, когда мы запускались, а не когда проверяли контакты.
+    fresh = [c for c in companies
+             if c.get("checked_days") is not None and c["checked_days"] <= ttl]
+    undated = [c for c in companies if c.get("checked_days") is None]
+    tiers = {"Горячий": 0, "Тёплый": 0, "Холодный": 0, "Нет данных": 0}
+    for company in companies:
+        label = company.get("tier_label") or "Нет данных"
+        tiers[label] = tiers.get(label, 0) + 1
 
     total = stats["total"] or 1
     print("=== АУДИТ БАЗЫ (что отдаётся клиенту) ===")
@@ -135,12 +155,19 @@ def base_report() -> int:
     print(f"компаний в выдаче:                 {len(companies)}")
     print(f"  из них с человеком:              {len(with_person)} "
           f"({len(with_person) / len(companies):.0%})")
-    print(f"  из них с подтверждённым каналом: {len(with_contact)} "
+    print(f"  из них с рабочим каналом:        {len(with_contact)} "
           f"({len(with_contact) / len(companies):.0%})")
     print()
+    print("по потенциалу (это первое, что видит клиент):")
+    for label in ("Горячий", "Тёплый", "Холодный", "Нет данных"):
+        count = tiers.get(label, 0)
+        print(f"  {label:12} {count:4}  ({count / len(companies):.0%})")
+    print()
     print(f"каналов людей всего:               {stats['total']}")
-    print(f"  подтверждено:                    {stats['confirmed']} "
+    print(f"  подтверждено (проверка «да»):    {stats['confirmed']} "
           f"({stats['confirmed'] / total:.1%})")
+    print(f"  вероятно (совпало имя):          {stats['probable']} "
+          f"({stats['probable'] / total:.1%})")
     print(f"  гипотеза по шаблону:             {stats['hypothesis']} "
           f"({stats['hypothesis'] / total:.1%})")
     print(f"  не подтверждено:                 {stats['unconfirmed']} "
@@ -148,17 +175,21 @@ def base_report() -> int:
     print()
     print("по видам канала:")
     for kind, counts in sorted(stats["by_kind"].items()):
-        print(f"  {kind:10} подтверждено {counts['confirmed']:4}, "
-              f"гипотез {counts['hypothesis']:4}, не подтв. {counts['unconfirmed']:3}")
+        print(f"  {kind:10} подтв. {counts['confirmed']:4}, вероятн. "
+              f"{counts['probable']:4}, гипотез {counts['hypothesis']:4}, "
+              f"не подтв. {counts['unconfirmed']:3}")
     print()
     print("по источнику (видно, какой источник даёт настоящие контакты):")
     for source, counts in sorted(stats["by_source"].items(),
                                  key=lambda kv: -kv[1]["confirmed"]):
-        print(f"  {source:16} подтверждено {counts['confirmed']:4}, "
-              f"гипотез {counts['hypothesis']:4}, не подтв. {counts['unconfirmed']:3}")
+        print(f"  {source:16} подтв. {counts['confirmed']:4}, вероятн. "
+              f"{counts['probable']:4}, гипотез {counts['hypothesis']:4}, "
+              f"не подтв. {counts['unconfirmed']:3}")
     print()
-    print(f"свежесть: {len(fresh)} из {len(companies)} проверены не позже {ttl} дн. "
-          f"({len(fresh) / len(companies):.0%})")
+    print(f"свежесть по дате контакта: {len(fresh)} из {len(companies)} "
+          f"проверены не позже {ttl} дн. ({len(fresh) / len(companies):.0%})")
+    if undated:
+        print(f"  без даты (старые записи): {len(undated)} — в свежесть не засчитаны")
     print()
     print("Важное различие: у гипотезы `is_valid=1` значит «домен принимает почту», "
           "а не «ящик существует».")

@@ -145,6 +145,38 @@ def main() -> int:
     checks.append(("запрос сужает выдачу", len(rows) == 1))
     checks.append(("в выдаче нужная компания", rows and rows[0]["company"] == "СтройМонтаж"))
 
+    # --- телефон в выгрузке и температура в первой колонке ----------------
+    fresh_db()
+    run = make_run()
+    seed(run, "Delta", "delta.ru", [
+        ("Олег Директоров", "коммерческий директор", [
+            channel("phone", "79037708749"),
+            channel("email", "o.d@delta.ru", guessed=True),
+        ])
+    ])
+    rows = store.export_rows(limit=50)
+    checks.append(("телефон попал в колонку «Телефон»",
+                   rows and rows[0]["phone"] == "79037708749"))
+    checks.append(("номер в выгрузке в машинном виде, без пробелов",
+                   rows and rows[0]["phone"].isdigit()))
+    checks.append(("потенциал стоит первой колонкой",
+                   store.EXPORT_COLUMNS[0][0] == "tier"))
+    checks.append(("приоритет — числом",
+                   rows and isinstance(rows[0]["priority"], int)))
+    checks.append(("горячий выше холодного",
+                   rows and rows[0]["tier"] == "Горячий"))
+
+    # --- компания без ЛПР с корпоративным телефоном -----------------------
+    fresh_db()
+    run = make_run()
+    seed(run, "Epsilon", "epsilon.ru", [],
+         [channel("phone", "74951234567")])
+    rows = store.export_rows(limit=50)
+    checks.append(("телефон компании в выгрузке",
+                   rows and rows[0]["company_phone"] == "74951234567"))
+    checks.append(("компания без ЛПР не пустая",
+                   rows and rows[0]["tier"] in ("Тёплый", "Горячий")))
+
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:
         print(f"  {'ok' if ok else 'ФЕЙЛ'}  {name}")

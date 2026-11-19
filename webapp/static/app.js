@@ -21,6 +21,29 @@ const state = {
   pollTimer: null,
   // Ручные решения по каналам: ключ "тип|значение" → "yes" | "no".
   verdicts: {},
+  // Что показывать. Клиент приходит не за «всеми строками», а за ответом
+  // «с кого начинать», поэтому фильтр по потенциалу — главный.
+  filters: { tier: "all", kind: "all", confirmed: false, multi: false },
+};
+
+/* Температура лида. Подписи совпадают с leadgen/tier.py: если разойдутся,
+   клиент увидит «Горячий» в списке и «Тёплый» в карточке. */
+const TIER_META = {
+  hot: { label: "Горячий", hint: "есть личный канал ЛПР — можно писать или звонить" },
+  warm: { label: "Тёплый", hint: "ЛПР найден, канал только корпоративный" },
+  cold: { label: "Холодный", hint: "ЛПР найден, контактов нет" },
+  empty: { label: "Нет данных", hint: "ЛПР не найден" },
+};
+
+const TIER_ORDER = ["hot", "warm", "cold", "empty"];
+
+/* Статус контакта. Это ответ на вопрос «реальный контакт или догадка»,
+   и он должен читаться без подсказки. */
+const STATUS_META = {
+  verified: { cls: "ok", mark: "✓", label: "подтверждён" },
+  probable: { cls: "guess", mark: "≈", label: "вероятно" },
+  unverified: { cls: "bad", mark: "·", label: "не проверен" },
+  rejected: { cls: "bad", mark: "✕", label: "отклонён" },
 };
 
 const fmt = (n) => (n === null || n === undefined || n === "" ? "—" : String(n));
@@ -102,6 +125,9 @@ async function loadBaseInfo() {
       `<span><b>${b.domains}</b> компаний</span>` +
       `<span><b>${b.people}</b> человек</span>` +
       `<span><b>${b.contacts}</b> подтверждённых контактов</span>` +
+      (b.contacts_probable
+        ? `<span class="base-dim">${b.contacts_probable} вероятных</span>`
+        : "") +
       `<span class="base-dim">${ttl}</span>`;
     box.classList.remove("hidden");
   } catch (e) {
@@ -199,7 +225,7 @@ async function markVerdict(button) {
     });
     state.verdicts[verdictKey(kind, value)] = verdict;
     if (verdict === "no") {
-      button.closest(".ch-item")?.remove();
+      button.closest(".ch-row, .ch-item")?.remove();
     } else {
       await openLead(state.currentCompanyId);
     }
@@ -241,7 +267,8 @@ function renderRun(run, stats) {
     ["Юрлицо по ИНН", `${fmt(stats.entity_confirmed)}<small> / ${fmt(stats.companies)}</small>`],
     ["Найдено людей", fmt(stats.people)],
     ["ЛПР подтверждён", fmt(stats.confirmed_leads)],
-    ["Канал ЛПР", fmt(stats.channels_confirmed)],
+    ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
+    ["Канал ЛПР ≈", fmt(stats.channels_probable)],
     ["Контакты компании", `${fmt(stats.company_tg)}<small> tg · ${fmt(stats.company_mail)} mail · ${fmt(stats.company_social)} соц</small>`],
     ["Канал-гипотеза", fmt(stats.channels_guessed)],
     [
@@ -267,6 +294,8 @@ function renderEmpty(title, text) {
   $("empty").innerHTML = `<h2>${title}</h2><p>${text}</p>`;
   $("leadsTable").classList.add("hidden");
   $("stats").innerHTML = "";
+  const filters = $("filters");
+  if (filters) filters.classList.add("hidden");
 }
 
 function channelCell(lead) {
@@ -298,6 +327,128 @@ function channelCell(lead) {
   return `<span class="channel none">не прошёл проверку</span>`;
 }
 
+/* ---------------- потенциал и фильтры ---------------- */
+
+function tierOf(lead) {
+  return TIER_META[lead.tier] ? lead.tier : "empty";
+}
+
+function countersOf(lead) {
+  return lead.counters || {};
+}
+
+function hasKind(lead, kind) {
+  const kinds = countersOf(lead).kinds || [];
+  if (kinds.includes(kind)) return true;
+  // Запасной путь для строк, собранных не через classify (старые прогоны).
+  if (kind === "telegram") return Boolean(lead.company_tg || lead.best_kind === "telegram");
+  if (kind === "email") return Boolean(lead.company_mail || lead.best_kind === "email");
+  if (kind === "phone") return Boolean(lead.company_phone || lead.best_kind === "phone");
+  return false;
+}
+
+function visibleLeads() {
+  const f = state.filters;
+  const rows = state.leads.filter((lead) => {
+    if (f.tier !== "all" && tierOf(lead) !== f.tier) return false;
+    if (f.confirmed && !countersOf(lead).personal_verified) return false;
+    if (f.multi && (countersOf(lead).channel_kinds || 0) < 2) return false;
+    if (f.kind !== "all" && !hasKind(lead, f.kind)) return false;
+    return true;
+  });
+  // Сортировка по температуре, внутри — по приоритету. Это и есть
+  // «выстроить приоритет», о котором просил клиент: список начинается
+  // с тех, кому писать сегодня.
+  rows.sort((a, b) => {
+    const ta = TIER_ORDER.indexOf(tierOf(a));
+    const tb = TIER_ORDER.indexOf(tierOf(b));
+    if (ta !== tb) return ta - tb;
+    return (b.priority || 0) - (a.priority || 0);
+  });
+  return rows;
+}
+
+function renderFilters() {
+  const box = $("filters");
+  if (!box) return;
+  if (!state.leads.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  const counts = { all: state.leads.length, hot: 0, warm: 0, cold: 0, empty: 0 };
+  for (const lead of state.leads) counts[tierOf(lead)] += 1;
+
+  const tierButton = (key, label) => `
+    <button class="f-btn tier-btn tier-${key} ${state.filters.tier === key ? "active" : ""}"
+            data-tier="${key}" title="${escapeHtml((TIER_META[key] || {}).hint || "")}">
+      ${label}<span class="f-count">${counts[key] || 0}</span>
+    </button>`;
+
+  const kindButton = (key, label) => `
+    <button class="f-btn ${state.filters.kind === key ? "active" : ""}"
+            data-kind="${key}">${label}</button>`;
+
+  const toggle = (key, label, title) => `
+    <button class="f-btn toggle ${state.filters[key] ? "active" : ""}"
+            data-toggle="${key}" title="${escapeHtml(title)}">${label}</button>`;
+
+  box.innerHTML = `
+    <div class="f-group">
+      ${tierButton("all", "Все")}
+      ${tierButton("hot", "Горячие")}
+      ${tierButton("warm", "Тёплые")}
+      ${tierButton("cold", "Холодные")}
+    </div>
+    <div class="f-sep"></div>
+    <div class="f-group">
+      ${kindButton("all", "Любой канал")}
+      ${kindButton("phone", "Телефон")}
+      ${kindButton("email", "Email")}
+      ${kindButton("telegram", "Telegram")}
+    </div>
+    <div class="f-sep"></div>
+    <div class="f-group">
+      ${toggle("confirmed", "Только подтверждённые", "Скрыть строки без подтверждённого личного канала")}
+      ${toggle("multi", "Несколько каналов", "Только те, до кого больше одного способа добраться")}
+    </div>
+    <div class="f-total" id="fTotal"></div>`;
+
+  box.classList.remove("hidden");
+
+  for (const button of box.querySelectorAll("[data-tier]")) {
+    button.addEventListener("click", () => {
+      state.filters.tier = button.dataset.tier;
+      renderTable();
+    });
+  }
+  for (const button of box.querySelectorAll("[data-kind]")) {
+    button.addEventListener("click", () => {
+      state.filters.kind = button.dataset.kind;
+      renderTable();
+    });
+  }
+  for (const button of box.querySelectorAll("[data-toggle]")) {
+    button.addEventListener("click", () => {
+      const key = button.dataset.toggle;
+      state.filters[key] = !state.filters[key];
+      renderTable();
+    });
+  }
+}
+
+function tierCell(lead) {
+  const tier = tierOf(lead);
+  const meta = TIER_META[tier];
+  const priority = lead.priority || 0;
+  return `
+    <span class="tier tier-${tier}" title="${escapeHtml(lead.tier_hint || meta.hint)}">
+      ${meta.label}
+    </span>
+    <div class="tier-prio" title="Приоритет: ${escapeHtml((lead.priority_reasons || []).join('; '))}">
+      ${priority}
+    </div>`;
+}
+
 function renderTable() {
   const body = $("leadsBody");
   if (!state.leads.length) {
@@ -310,7 +461,22 @@ function renderTable() {
   $("empty").classList.add("hidden");
   $("leadsTable").classList.remove("hidden");
 
-  body.innerHTML = state.leads
+  renderFilters();
+  const rows = visibleLeads();
+  const total = $("fTotal");
+  if (total) {
+    total.textContent = rows.length === state.leads.length
+      ? `${rows.length} ${plural(rows.length, "компания", "компании", "компаний")}`
+      : `${rows.length} из ${state.leads.length}`;
+  }
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="8" class="f-none">
+      Под этот фильтр не подошла ни одна компания. Это честный ответ:
+      в базе нет строк с такими каналами, а не «мы их спрятали».</td></tr>`;
+    return;
+  }
+
+  body.innerHTML = rows
     .map((lead) => {
       const share = lead.trigger_share;
       const strength = lead.strength || "?";
@@ -326,6 +492,7 @@ function renderTable() {
 
       return `
       <tr data-id="${lead.id}">
+        <td class="tier-cell">${tierCell(lead)}</td>
         <td>
           <div class="co-name">${escapeHtml(lead.name)}${
             lead.reuse_note
@@ -447,12 +614,183 @@ function shortCompanyNote(channel) {
   return parts.join(" · ");
 }
 
+const CHANNEL_LABEL = {
+  telegram: "Telegram",
+  phone: "Телефон",
+  email: "Email",
+  whatsapp: "WhatsApp",
+  vk: "ВКонтакте",
+  github: "GitHub",
+  habr: "Хабр",
+  tenchat: "TenChat",
+  linkedin: "LinkedIn",
+  x: "X",
+  ok: "Одноклассники",
+  dzen: "Дзен",
+};
+
+function shortUrl(url) {
+  return String(url || "").replace(/^https?:\/\//, "").replace(/\/$/, "").slice(0, 46);
+}
+
+/* Блок «Контакты» — главный экран карточки.
+
+   Порядок здесь не косметический: сначала потенциал и итог по статусам,
+   потом люди с каналами, и только потом всё остальное. Клиент должен
+   за один взгляд понять, есть ли к кому идти, и где догадка, а где факт. */
+function contactsBlock(lead) {
+  const people = lead.people || [];
+  const companyChannels = lead.company_channels || [];
+
+  if (!people.length && !companyChannels.length) {
+    return `<div class="block"><h3>Контакты</h3>
+      <div class="notice">Контактов нет. Обычно это значит, что сайт отдал пустой
+      HTML, закрылся от бота или собран на SPA без серверного рендера.
+      Компания осталась в списке, но заходить в неё пока некуда.</div></div>`;
+  }
+
+  const summary = { verified: 0, probable: 0, unverified: 0, rejected: 0 };
+  for (const person of people) {
+    for (const channel of person.channels) {
+      summary[channel.status] = (summary[channel.status] || 0) + 1;
+    }
+  }
+  for (const channel of companyChannels) {
+    summary[channel.status] = (summary[channel.status] || 0) + 1;
+  }
+
+  const summaryLine = `
+    <div class="ch-summary">
+      <span class="ch-badge ok">✓ подтверждён ${summary.verified}</span>
+      <span class="ch-badge guess">≈ вероятно ${summary.probable}</span>
+      <span class="ch-badge bad">· не проверен ${summary.unverified}</span>
+      ${summary.rejected ? `<span class="ch-badge bad">✕ отклонён ${summary.rejected}</span>` : ""}
+    </div>`;
+
+  const row = (channel, personName) => {
+    const meta = STATUS_META[channel.status] || STATUS_META.unverified;
+    const href = channelHref(channel);
+    const label = channelLabel(channel);
+    const date = (channel.last_checked_at || channel.found_at || "").slice(0, 10);
+    const source = channel.source_url
+      ? `<a class="ch-src" href="${escapeHtml(channel.source_url)}" target="_blank"
+            rel="noopener">${escapeHtml(shortUrl(channel.source_url))}</a>`
+      : "";
+    const kindName = CHANNEL_LABEL[channel.kind] || channel.kind;
+    const phoneKind = channel.phone_kind
+      ? `<span class="ch-tag">${escapeHtml(channel.phone_kind)}</span>`
+      : "";
+    const body = href
+      ? `<a class="ch-val" href="${escapeHtml(href)}" target="_blank"
+            rel="noopener">${escapeHtml(label)}</a>`
+      : `<span class="ch-val">${escapeHtml(label)}</span>`;
+    return `<li class="ch-row status-${meta.cls}">
+      <span class="ch-mark">${meta.mark}</span>
+      <span class="ch-kind">${escapeHtml(kindName)}</span>
+      ${body}${phoneKind}
+      <span class="ch-status">${meta.label}</span>
+      <div class="ch-why">${escapeHtml(channel.reason || "")}${
+        date ? ` · проверено ${escapeHtml(date)}` : ""
+      }${source ? ` · источник: ${source}` : ""}</div>
+      ${verdictControls(channel, personName || "")}
+    </li>`;
+  };
+
+  const personBlock = (person) => {
+    const real = (person.channels || []).filter(
+      (c) => !c.guessed && c.status !== "rejected"
+    );
+    const guessed = (person.channels || []).filter((c) => c.guessed);
+    const rejected = (person.channels || []).filter((c) => c.status === "rejected");
+
+    const guessedBlock = guessed.length
+      ? `<details class="ch-guess">
+          <summary>${guessed.length} ${plural(guessed.length, "вариант", "варианта", "вариантов")}
+            адреса по шаблону</summary>
+          <div class="ch-guess-note">Домен принимает почту, но существует ли
+            конкретный ящик и принадлежит ли он этому человеку — не проверено.
+            Это гипотеза, а не найденный контакт.</div>
+          <ul class="ch-list">${guessed.map((c) => row(c, person.full_name)).join("")}</ul>
+        </details>`
+      : "";
+
+    const rejectedBlock = rejected.length
+      ? `<div class="ch-rejected">проверка отклонила: ${
+          rejected.map((c) => escapeHtml(channelLabel(c))).join(", ")
+        }</div>`
+      : "";
+
+    return `<div class="person-card">
+      <div class="person-top">
+        <span class="person-name">${escapeHtml(person.full_name)}</span>
+        <span class="num">${(person.score || 0).toFixed(2)}</span>
+      </div>
+      <div class="person-role">${escapeHtml(person.role || "роль не определена")}${
+        person.role_class === "decision_maker" ? ' · <span class="tag">ЛПР</span>' : ""
+      }</div>
+      ${
+        real.length
+          ? `<ul class="ch-list">${real.map((c) => row(c, person.full_name)).join("")}</ul>`
+          : `<div class="person-role muted">Личных каналов не найдено.</div>`
+      }
+      ${guessedBlock}${rejectedBlock}
+    </div>`;
+  };
+
+  const companyBlock = companyChannels.length
+    ? `<div class="person-card company-card">
+        <div class="person-top">
+          <span class="person-name">Контакты компании</span>
+          <span class="muted">не личный контакт ЛПР</span>
+        </div>
+        <div class="person-role">Опубликованы самой компанией. Годятся как вход
+          в диалог, когда личного канала нет.</div>
+        <ul class="ch-list">${companyChannels.map((c) => row(c, "")).join("")}</ul>
+      </div>`
+    : "";
+
+  return `<div class="block contacts-block">
+    <h3>Контакты</h3>
+    ${summaryLine}
+    <div class="ch-legend">
+      <span><b>✓ подтверждён</b> — проверка вернула «да»</span>
+      <span><b>≈ вероятно</b> — совпало имя или домен принимает почту</span>
+      <span><b>· не проверен</b> — нашли, но проверить нечем</span>
+    </div>
+    ${people.map(personBlock).join("")}
+    ${companyBlock}
+  </div>`;
+}
+
 async function openLead(companyId) {
   const lead = await api(`/api/leads/${companyId}`);
   $("dName").textContent = lead.name;
   $("dDomain").textContent = lead.domain || "домен не найден";
 
   const parts = [];
+
+  // Первое, что видит клиент. Не название компании и не score, а ответ на
+  // вопрос «стоит ли сюда идти и почему именно столько».
+  const tier = tierOf(lead);
+  const tierMeta = TIER_META[tier];
+  const reasons = (lead.priority_reasons || [])
+    .map((r) => `<li>${escapeHtml(r)}</li>`)
+    .join("");
+  parts.push(`
+    <div class="tier-banner tier-${tier}">
+      <div class="tier-banner-main">
+        <span class="tier-banner-label">${tierMeta.label}</span>
+        <span class="tier-banner-prio" title="Приоритет 0–100: чем выше, тем раньше звонить">
+          приоритет ${lead.priority || 0}
+        </span>
+      </div>
+      <div class="tier-banner-hint">${escapeHtml(lead.tier_hint || tierMeta.hint)}</div>
+      ${reasons ? `<ul class="tier-banner-reasons">${reasons}</ul>` : ""}
+    </div>`);
+
+  // Контакты сразу под плашкой: клиент пришёл за ними, а не за сигналом найма.
+  parts.push(contactsBlock(lead));
+
 
   // Карточка из базы — это не «свежий сбор». Если не сказать этого прямо,
   // клиент считает, что контакты проверены только что.
@@ -523,94 +861,8 @@ async function openLead(companyId) {
       </div>`);
   }
 
-  if (lead.company_channels && lead.company_channels.length) {
-    const items = lead.company_channels
-      .map((ch) => {
-        const cls = ch.is_valid ? "ok" : "bad";
-        const mark = ch.is_valid ? "✓" : "✕";
-        const short = shortCompanyNote(ch);
-        const note = short
-          ? `<span class="note" title="${escapeHtml(ch.check_note || "")}">${escapeHtml(short)}</span>`
-          : "";
-        const href = channelHref(ch);
-        const label = channelLabel(ch);
-        const body = href
-          ? `<a class="val" href="${href}" target="_blank" rel="noopener"
-                title="${escapeHtml(ch.check_note || "")}">${escapeHtml(label)}</a>`
-          : `<span class="val">${escapeHtml(label)}</span>`;
-        return `<li class="ch-item ${cls}">
-          <span class="mark">${mark}</span>${body}${note}${verdictControls(ch, "")}</li>`;
-      })
-      .join("");
-    parts.push(`
-      <div class="block">
-        <h3>Контакты компании</h3>
-        <div class="legend"><span>✓ опубликован компанией</span><span>✕ не прошёл</span></div>
-        <ul class="ch-list">${items}</ul>
-        <div class="notice" style="margin-top:10px">Это не личный контакт ЛПР, а канал или адрес, который компания опубликовала сама на своём сайте. Годится как вход в диалог, когда личного контакта нет.</div>
-      </div>`);
-  }
-
   if (!lead.profile_ok || !lead.domain) {
     parts.push(`<div class="block"><div class="notice">Профиль работодателя не разобрался или домен не указан — пайплайн не смог перейти к поиску людей. Компания осталась в списке как сигнал, но без контактов.</div></div>`);
-  }
-
-  if (lead.people.length) {
-    parts.push(`<div class="block"><h3>Найденные люди</h3>
-      <div class="legend"><span>✓ подтверждён</span><span>? гипотеза</span><span>✕ не прошёл</span></div>`);
-    for (const person of lead.people) {
-      // Реальные каналы — вперёд, шаблоны адреса — в свёрнутую строку.
-      // Семь догадок подряд в карточке читаются как «база адресов», хотя
-      // это одна гипотеза, размноженная по форматам логина.
-      const real = person.channels.filter((c) => !c.guessed);
-      const guessed = person.channels.filter((c) => c.guessed);
-      const shown = real.slice(0, 5);
-      const hiddenReal = real.length - shown.length;
-
-      const renderItem = (ch) => {
-        const cls = ch.is_valid && !ch.guessed ? "ok" : ch.is_valid ? "guess" : "bad";
-        const mark = cls === "ok" ? "✓" : cls === "guess" ? "?" : "✕";
-        const note = shortNote(ch) ? `<span class="note">${shortNote(ch)}</span>` : "";
-        const href = channelHref(ch);
-        const body = href
-          ? `<a class="val" href="${href}" target="_blank" rel="noopener"
-                title="${escapeHtml(ch.check_note || "")}">${escapeHtml(channelLabel(ch))}</a>`
-          : `<span class="val">${escapeHtml(channelLabel(ch))}</span>`;
-        return `<li class="ch-item ${cls}"><span class="mark">${mark}</span>${body}${note}${verdictControls(ch, person.full_name)}</li>`;
-      };
-
-      const channels = shown.map(renderItem).join("");
-      const more = hiddenReal > 0 ? `<li class="ch-more">и ещё ${hiddenReal}</li>` : "";
-
-      let guessedBlock = "";
-      if (guessed.length) {
-        const rows = guessed.map(renderItem).join("");
-        guessedBlock = `<details class="ch-guess">
-            <summary>${guessed.length} ${plural(guessed.length, "вариант", "варианта", "вариантов")} адреса по шаблону</summary>
-            <div class="ch-guess-note">Домен принимает почту (MX есть), но существует ли конкретный ящик — не проверено. Это гипотеза, а не найденный контакт.</div>
-            <ul class="ch-list">${rows}</ul>
-          </details>`;
-      }
-
-      const emptyNote = !real.length
-        ? `<div class="person-role" style="margin-top:8px">Личных каналов не найдено — только шаблоны адреса.</div>`
-        : "";
-
-      parts.push(`
-        <div class="person-card">
-          <div class="person-top">
-            <span class="person-name">${escapeHtml(person.full_name)}</span>
-            <span class="num">${(person.score || 0).toFixed(2)}</span>
-          </div>
-          <div class="person-role">${escapeHtml(person.role || "роль не определена")} · ${escapeHtml(person.role_class)} · источников: ${person.sources_agree}</div>
-          ${channels ? `<ul class="ch-list">${channels}${more}</ul>` : ""}
-          ${emptyNote}
-          ${guessedBlock}
-        </div>`);
-    }
-    parts.push(`</div>`);
-  } else {
-    parts.push(`<div class="block"><h3>Люди</h3><div class="muted" style="font-size:13px">Никого не нашли. Скорее всего сайт отдал пустой HTML, закрылся от бота или это SPA.</div></div>`);
   }
 
   const firstPerson = lead.people[0];

@@ -11,7 +11,7 @@ import yaml
 from .models import Channel, Company, Evidence, Person, Resolution
 from .resolve import build_resolution, merge_people
 from .sources import EgrulSource, WebsiteSource, domain_for, email_candidates, fetch
-from . import social
+from . import providers, social
 from .telegram import check_handle
 from .verify import SOCIAL_KINDS, check_email, check_social, verify_person_channels
 
@@ -68,6 +68,9 @@ class Pipeline:
         self.profile_checks: dict[tuple[str, str], dict] = {}
         # Почему поиск не сработал — чтобы «нет контактов» не путалось с «не искали».
         self.search_note = ""
+        # Почему не искались личные контакты. Отдельная строка, потому что
+        # «нет телефона у ЛПР» и «провайдер не подключён» — разные факты.
+        self.contacts_note = ""
 
         # Адрес userbot'а на машине, где виден Telegram. hh.ru с зарубежного
         # IP отдаёт 451, Telegram с российского недоступен — поэтому половины
@@ -81,6 +84,7 @@ class Pipeline:
         self.personal_profiles = set()
         self.profile_checks = {}
         self.search_note = ""
+        self.contacts_note = ""
 
         # Сайт идёт первым: из подвала страницы берётся ИНН, а без него
         # ЕГРЮЛ ищет по названию и находит не то юрлицо.
@@ -108,6 +112,9 @@ class Pipeline:
         # были и имя человека, и компания. Иначе однофамилец с тем же логином.
         self._enrich_with_profiles(people, company)
         self._enrich_with_websearch(people, company)
+        # Платный провайдер личных контактов. Без него потолок покрытия —
+        # общий телефон и отдел продаж: сайт не публикует личный номер ЛПР.
+        self._enrich_with_contacts(people, company)
 
         # Сначала решающие роли: верификация каналов стоит времени.
         people.sort(key=lambda p: {"decision_maker": 0, "influencer": 1}.get(p.role_class, 2))
@@ -133,6 +140,8 @@ class Pipeline:
         # Отдельно и явно: «поиск не работал» — не то же самое, что «не нашлось».
         if self.search_note:
             resolution.reasons.append(self.search_note)
+        if self.contacts_note:
+            resolution.reasons.append(self.contacts_note)
         return resolution
 
     @staticmethod
@@ -146,6 +155,53 @@ class Pipeline:
         if module.remote_command():
             return True, "удалённый userbot"
         return module.available()
+
+    def _enrich_with_contacts(self, people: list[Person], company: Company) -> None:
+        """Личные контакты из платного провайдера.
+
+        Единственный законный способ получить личный рабочий телефон ЛПР:
+        сайт публикует общий номер, а не номер коммерческого директора.
+        Поэтому отсутствие провайдера — это не «у человека нет телефона»,
+        а «мы его не искали», и в причины это пишется отдельной строкой.
+
+        Ошибка провайдера не должна ронять компанию: сайт уже собран, и
+        терять его из-за чужого API нельзя.
+        """
+        mode = (self.cfg.get("contacts") or {}).get("provider", "off")
+        provider = providers.build_contact_provider(mode)
+        if provider is None:
+            _ready, why = providers.contacts_status(mode)
+            self.contacts_note = f"личные контакты не искались: {why}"
+            return
+
+        ready, why = provider.available()
+        if not ready:
+            self.contacts_note = f"личные контакты не искались: {why}"
+            return
+
+        added = 0
+        for person in people[:10]:
+            try:
+                extra = provider.find_person(company, person)
+            except NotImplementedError as exc:
+                # Провайдер выбран, но разбор ответа не написан. Это надо
+                # сказать прямо, а не показывать пустой список контактов.
+                self.contacts_note = f"провайдер {provider.name}: {exc}"
+                return
+            except Exception as exc:  # noqa: BLE001 — чужой API, любой сбой
+                log.warning("контакты %s: %s", person.full_name, exc)
+                self.contacts_note = f"провайдер {provider.name} упал: {exc}"
+                continue
+            if extra:
+                person.channels.extend(extra)
+                added += len(extra)
+
+        if added:
+            log.info("%s: провайдер %s дал %d контактов", company.name, provider.name, added)
+        else:
+            self.contacts_note = (
+                f"провайдер {provider.name} не нашёл личных контактов"
+            )
 
     def _enrich_with_userbot(self, people: list[Person], company: Company) -> None:
         """Найти личный Telegram по ФИО через userbot.
@@ -515,6 +571,38 @@ class Pipeline:
                     check_note=f"{prefix}опубликован на сайте; {note}",
                     guessed=False,
                     strength=level,
+                )
+            )
+
+        # Телефоны компании. Два уровня достоверности: номер со страницы
+        # контактов опубликован намеренно (факт), номер, найденный где-то ещё, —
+        # тоже факт публикации, но не факт, что это телефон для продаж.
+        for phone, item in list(self.website.general_phones.items())[:2]:
+            channels.append(
+                Channel(
+                    kind="phone",
+                    value=phone,
+                    source_kind="website",
+                    source_url=item["url"],
+                    is_valid=True,
+                    check_note="номер опубликован компанией: подвал или страница контактов",
+                    guessed=False,
+                    strength=2,
+                )
+            )
+        for phone, item in list(self.website.company_phones.items())[:2]:
+            if phone in self.website.general_phones or phone in self.website.person_phones:
+                continue
+            channels.append(
+                Channel(
+                    kind="phone",
+                    value=phone,
+                    source_kind="website",
+                    source_url=item["url"],
+                    is_valid=True,
+                    check_note="номер найден на сайте компании",
+                    guessed=False,
+                    strength=1,
                 )
             )
 

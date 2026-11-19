@@ -157,9 +157,12 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv"):
             "stats": {
                 "rows": len(rows),
                 "with_person": sum(1 for r in rows if r["person"]),
+                "with_phone": sum(1 for r in rows if r.get("phone")),
                 "with_telegram": sum(1 for r in rows if r["telegram"]),
                 "with_email": sum(1 for r in rows if r["email"]),
                 "with_socials": sum(1 for r in rows if r["socials"]),
+                "hot": sum(1 for r in rows if r.get("tier") == "Горячий"),
+                "warm": sum(1 for r in rows if r.get("tier") == "Тёплый"),
             },
         }
 

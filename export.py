@@ -50,10 +50,17 @@ def main() -> int:
     with_person = sum(1 for r in rows if r["person"])
     print(f"строк:            {len(rows)}")
     print(f"с ФИО:            {with_person}")
+    print(f"с телефоном:      {sum(1 for r in rows if r.get('phone'))}")
     print(f"с телеграмом:     {sum(1 for r in rows if r['telegram'])}")
     print(f"с почтой:         {sum(1 for r in rows if r['email'])}")
     print(f"с соцсетями:      {sum(1 for r in rows if r['socials'])}")
     print(f"только контакты компании: {sum(1 for r in rows if not r['person'])}")
+    print()
+    print("по потенциалу (первая колонка файла):")
+    for label in ("Горячий", "Тёплый", "Холодный", "Нет данных"):
+        count = sum(1 for r in rows if r.get("tier") == label)
+        if count:
+            print(f"  {label:12} {count}")
     print(f"\nфайл: {path}")
     return 0
 

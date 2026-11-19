@@ -125,6 +125,11 @@ def verify_person_channels(person, want_smtp: bool = False, delay: float = 0.4) 
         if channel.source_kind == "userbot":
             channel.is_valid = channel.strength >= 1
             continue
+        if channel.kind == "phone":
+            # Номер нельзя проверить, не позвонив. Сила уже проставлена по
+            # происхождению (2 — номер в блоке сотрудника, 1 — общий с сайта),
+            # и перезаписывать её нулём «неизвестный тип канала» нельзя.
+            continue
         if channel.kind == "email":
             # Паттерн проверяем только по MX: SMTP-хендшейк на догадке бессмысленен.
             level, note = check_email(channel.value, want_smtp=want_smtp and not channel.guessed)

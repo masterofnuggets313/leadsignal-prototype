@@ -216,6 +216,25 @@ def _social_in(tag) -> list[tuple[str, str]]:
     return out
 
 
+def _phones_in(tag) -> list[str]:
+    """Телефоны в блоке разметки. `tel:`-ссылки первыми: там номер машинный."""
+    tel_links = [
+        a["href"][4:].strip()
+        for a in tag.find_all("a", href=True)
+        if a["href"].lower().startswith("tel:")
+    ]
+    return phones.extract_any(tag.get_text(" ", strip=True), tel_links)
+
+
+def _is_contact_page(url: str) -> bool:
+    """Страница контактов или реквизитов: номера на ней — общие по определению."""
+    low = (url or "").lower()
+    return any(
+        marker in low
+        for marker in ("contact", "kontakt", "контакт", "svyaz", "requisit", "rekvizit")
+    )
+
+
 def _name_tokens(full_name: str) -> list[str]:
     tokens = [translit(part) for part in full_name.split()]
     return [t for t in tokens if len(t) >= 4]
@@ -251,6 +270,20 @@ def extract_people(soup: BeautifulSoup, page_url: str) -> list[Person]:
             person.channels.append(Channel("telegram", username, "website", page_url))
         for network, handle in _social_in(tag):
             person.channels.append(Channel(network, handle, "website", page_url))
+        # Номер, стоящий в том же блоке, что ФИО и должность, — единственный
+        # случай, когда телефон вообще можно связать с человеком. Сила 2, но
+        # не «подтверждён»: см. contact_status.status().
+        for phone in _phones_in(tag):
+            person.channels.append(
+                Channel(
+                    "phone",
+                    phone,
+                    "website",
+                    page_url,
+                    strength=2,
+                    check_note="номер указан в блоке сотрудника",
+                )
+            )
         people.append(person)
 
     # Второй проход: контакты со страницы, которые не попали в карточку,
@@ -319,6 +352,11 @@ class WebsiteSource:
         self.company_social: dict[tuple[str, str], dict] = {}
         # Мобильные с сайта: вход в поиск Telegram по номеру.
         self.company_phones: dict[str, dict] = {}
+        # Общие номера (подвал, страница контактов). Хранятся отдельно, чтобы
+        # потом отобрать их у сотрудников, а не выдать общий номер за личный.
+        self.general_phones: dict[str, dict] = {}
+        # Номера, оставшиеся у сотрудников после снятия общих.
+        self.person_phones: set[str] = set()
 
     def _collect_company_channels(self, soup: BeautifulSoup, page_url: str,
                                   people: list[Person]) -> None:
@@ -401,6 +439,20 @@ class WebsiteSource:
             if phone not in self.company_phones:
                 self.company_phones[phone] = {"phone": phone, "url": page_url}
 
+        # Общие номера: подвал и страница контактов. Именно они не должны
+        # достаться сотруднику — «номер рядом с фамилией» и «номер компании»
+        # выглядят одинаково, пока не знаешь, откуда он взят.
+        general: list[str] = []
+        footer = soup.find("footer")
+        if footer is not None:
+            general += _phones_in(footer)
+        if _is_contact_page(page_url):
+            general += _phones_in(soup)
+        for phone in general:
+            if phone in self.general_phones:
+                continue
+            self.general_phones[phone] = {"phone": phone, "url": page_url}
+
         # Часть ссылок лежит не в <a>, а в скрипте, data-атрибуте или мета-теге.
         # Пример: на aquadrenag.ru VK-ссылка есть только в разметке виджета,
         # и обход по анкорам её не видел.
@@ -430,6 +482,24 @@ class WebsiteSource:
                 "url": page_url,
             }
 
+    def _demote_general_phones(self, people: list[Person]) -> None:
+        """Отобрать у сотрудников номера, которые компания публикует как общие.
+
+        Правило простое и намеренно грубое: если номер стоит в подвале или на
+        странице контактов — он общий, кем бы ни был человек в соседнем блоке.
+        Обратное правило («номер рядом с ФИО значит его») даёт ложные личные
+        контакты, а ложный личный контакт хуже отсутствия контакта: по нему
+        звонят и попадают не туда.
+        """
+        if not self.general_phones:
+            return
+        for person in people:
+            person.channels = [
+                channel
+                for channel in person.channels
+                if not (channel.kind == "phone" and channel.value in self.general_phones)
+            ]
+
     def crawl(self, company: Company, timeout: int = 12, max_pages: int = 4,
               delay: float = 1.0, allow_render: bool = True) -> list[Person]:
         self.last_note = ""
@@ -438,6 +508,8 @@ class WebsiteSource:
         self.company_emails = {}
         self.company_social = {}
         self.company_phones = {}
+        self.general_phones = {}
+        self.person_phones = set()
         site = (company.site or "").strip()
         if not site:
             self.last_note = "сайт не указан"
@@ -503,7 +575,21 @@ class WebsiteSource:
                         company.inn = found
                     break
 
-        return _dedupe_people(people)
+        return self._final_people(people)
+
+    def _final_people(self, people: list[Person]) -> list[Person]:
+        """Склейка дублей и снятие общих номеров с сотрудников — в одном месте."""
+        merged = _dedupe_people(people)
+        self._demote_general_phones(merged)
+        # Номера, оставшиеся у людей, не должны попасть в каналы компании:
+        # один и тот же телефон не может быть и личным, и общим.
+        self.person_phones = {
+            channel.value
+            for person in merged
+            for channel in person.channels
+            if channel.kind == "phone"
+        }
+        return merged
 
 
 class EgrulSource:

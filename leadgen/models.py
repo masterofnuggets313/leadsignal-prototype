@@ -13,15 +13,32 @@ RoleClass = Literal["decision_maker", "influencer", "unknown"]
 # Порядок предпочтения канала: сначала то, что реально читают и на что отвечают.
 CHANNEL_ORDER = {
     "telegram": 0,
-    "email": 1,
-    "github": 2,
-    "vk": 3,
-    "habr": 4,
-    "tenchat": 5,
-    "linkedin": 6,
-    "x": 7,
-    "ok": 8,
-    "dzen": 9,
+    "phone": 1,
+    "email": 2,
+    "whatsapp": 3,
+    "github": 4,
+    "vk": 5,
+    "habr": 6,
+    "tenchat": 7,
+    "linkedin": 8,
+    "x": 9,
+    "ok": 10,
+    "dzen": 11,
+}
+
+CHANNEL_LABELS = {
+    "telegram": "Telegram",
+    "phone": "Телефон",
+    "email": "Email",
+    "whatsapp": "WhatsApp",
+    "github": "GitHub",
+    "vk": "ВКонтакте",
+    "habr": "Хабр",
+    "tenchat": "TenChat",
+    "linkedin": "LinkedIn",
+    "x": "X",
+    "ok": "Одноклассники",
+    "dzen": "Дзен",
 }
 
 
@@ -69,6 +86,10 @@ class Channel:
     check_note: str = ""
     guessed: bool = False
     strength: int = 0
+    # Даты — не украшение. Без них «свежесть» в отчёте считалась по дате
+    # прогона, а не по дате контакта, и всегда выходило 100%.
+    found_at: str = ""
+    last_checked_at: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -80,6 +101,8 @@ class Channel:
             "check_note": self.check_note,
             "guessed": self.guessed,
             "strength": self.strength,
+            "found_at": self.found_at,
+            "last_checked_at": self.last_checked_at,
         }
 
 

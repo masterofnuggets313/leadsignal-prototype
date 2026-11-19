@@ -279,7 +279,10 @@ def main() -> int:
     checks.append(("строк компаний три", overview["companies"] == 3))
     checks.append(("уникальных доменов два", overview["domains"] == 2))
     checks.append(("свежих доменов один", overview["domains_fresh"] == 1))
-    checks.append(("контактов — уникальные значения", overview["contacts"] == 2))
+    checks.append(("подтверждённых контактов нет — сила 1 это не подтверждение",
+                   overview["contacts"] == 0))
+    checks.append(("вероятные посчитаны отдельно",
+                   overview["contacts_probable"] == 2))
 
     failed_checks = [name for name, ok in checks if not ok]
     for name, ok in checks:
