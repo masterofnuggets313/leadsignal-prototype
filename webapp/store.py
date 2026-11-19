@@ -136,6 +136,9 @@ CREATE TABLE IF NOT EXISTS channel_verdicts (
 CREATE INDEX IF NOT EXISTS idx_companies_run ON companies(run_id);
 CREATE INDEX IF NOT EXISTS idx_people_company ON people(company_id);
 CREATE INDEX IF NOT EXISTS idx_channels_person ON channels(person_id);
+-- Выдача из базы ищет последний снимок по домену. Без индекса на lower(domain)
+-- это полный перебор всех прогонов: на тысяче строк терпимо, на миллионе — нет.
+CREATE INDEX IF NOT EXISTS idx_companies_domain ON companies(lower(domain));
 CREATE INDEX IF NOT EXISTS idx_evidence_person ON evidence(person_id);
 """
 
@@ -904,7 +907,16 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
 
     Пустые карточки (без людей и без контактов) не отдаются: это следы
     таймаутов, а не лиды.
+
+    Отбор последнего снимка делает SQL, а не Python: база растёт с каждым
+    прогоном, и выгружать её целиком ради дедупликации — путь к тому, что
+    на миллионе строк выдача начнёт думать минутами.
     """
+    tokens = _query_tokens(query)
+    # Фильтр по нише отсекает часть строк уже после выборки, поэтому берём
+    # с запасом — иначе при узком запросе вернётся меньше, чем просили.
+    fetch = max(limit * 5, limit + 20) if tokens else limit
+
     with connect() as conn:
         rows = conn.execute(
             "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
@@ -914,17 +926,20 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
             "          WHERE p.company_id = c.id AND ch.is_valid = 1 AND ch.guessed = 0) AS contacts"
             " FROM companies c JOIN runs r ON c.run_id = r.id"
             " WHERE r.status = 'done' AND c.domain <> ''"
+            # Оставляем только самый свежий снимок каждого домена.
+            "   AND NOT EXISTS ("
+            "     SELECT 1 FROM companies c2 JOIN runs r2 ON c2.run_id = r2.id"
+            "     WHERE lower(c2.domain) = lower(c.domain) AND r2.status = 'done'"
+            "       AND (r2.created_at > r.created_at"
+            "            OR (r2.created_at = r.created_at AND c2.id > c.id))"
+            "   )"
             " ORDER BY r.created_at DESC, c.id DESC"
+            " LIMIT ?",
+            (fetch,),
         ).fetchall()
 
-    tokens = _query_tokens(query)
-    seen: set[str] = set()
     out: list[dict] = []
     for row in rows:
-        domain = (row["domain"] or "").lower()
-        if domain in seen:
-            continue
-        seen.add(domain)
         if not row["people"] and not row["contacts"]:
             continue
         if not _row_matches(row, tokens):

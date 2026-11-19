@@ -228,6 +228,45 @@ def main() -> int:
     checks.append(("пустые карточки не отдаются",
                    all(r["domain"] != "void.ru" for r in store.list_base_companies(limit=10))))
 
+    print("\n[дедупликация на объёме]")
+    fresh_db()
+    # 300 снимков на 30 доменов: проверяем, что «последний по домену» режется
+    # в SQL, а не в Python. Цифра маленькая, но логика та же, что на миллионе.
+    import time
+
+    with store.connect() as conn:
+        for i in range(10):
+            run_id = conn.execute(
+                "INSERT INTO runs (query, area, pages, min_strength, status, note, created_at)"
+                " VALUES ('объём', 'msk', 1, 'warm', 'done', '', ?)",
+                ((datetime.now() - timedelta(days=10 - i)).strftime("%Y-%m-%d %H:%M:%S"),),
+            ).lastrowid
+            for d in range(30):
+                company_id = conn.execute(
+                    "INSERT INTO companies (run_id, name, domain, industry)"
+                    " VALUES (?,?,?,'digital-агентство')",
+                    (run_id, f"Компания {d}", f"site{d}.ru"),
+                ).lastrowid
+                person_id = conn.execute(
+                    "INSERT INTO people (company_id, full_name, role, role_class, score, verdict)"
+                    " VALUES (?,?, 'Генеральный директор', 'decision_maker', 0.8, 'yes')",
+                    (company_id, f"Директор {d}"),
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO channels (person_id, kind, value, source_kind, source_url,"
+                    " is_valid, guessed, strength) VALUES (?, 'email', ?, 'pattern', '', 1, 0, 1)",
+                    (person_id, f"d{d}@site{d}.ru"),
+                )
+
+    started = time.time()
+    rows = store.list_base_companies(limit=50)
+    elapsed = time.time() - started
+    checks.append(("по одной строке на домен", len(rows) == 30))
+    checks.append(("домены уникальны", len({r["domain"] for r in rows}) == 30))
+    checks.append(("выбран самый свежий снимок", all(r["age_days"] < 2 for r in rows)))
+    checks.append(("уложились в разумное время", elapsed < 2.0))
+    print(f"       (300 снимков, 30 доменов → {len(rows)} строк за {elapsed * 1000:.0f} мс)")
+
     print("\n[что накоплено в базе]")
     fresh_db()
     r1 = make_run(days_ago(1))
