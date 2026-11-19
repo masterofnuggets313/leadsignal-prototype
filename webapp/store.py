@@ -7,6 +7,7 @@ Postgres меняется строка подключения, а не моде�
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -872,3 +873,66 @@ def base_overview() -> dict:
         "people": people["people"] or 0,
         "contacts": contacts["contacts"] or 0,
     }
+
+
+def _query_tokens(query: str) -> list[str]:
+    """Значимые куски запроса: слова от четырёх букв, по пять символов основы.
+
+    Пять символов, а не полное слово, потому что «продаж» должно совпадать и
+    с «продажи», и с «продажам». Морфологию в прототипе не разбираем — для
+    фильтра по нише этого достаточно.
+    """
+    words = re.findall(r"[0-9A-Za-zА-Яа-яЁё]+", (query or "").lower())
+    return [w[:5] for w in words if len(w) >= 4]
+
+
+def _row_matches(row, tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+    haystack = " ".join(
+        str(row[key] or "") for key in ("name", "industry", "roles", "legal_name")
+    ).lower()
+    return any(token in haystack for token in tokens)
+
+
+def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
+    """Компании из накопленной базы — по одной строке на домен.
+
+    Это выдача «без сбора»: если десять клиентов просят одно и то же, все
+    десять получают один и тот же список из базы, а внешние API не вызываются.
+    Свежие компании идут первыми, потому что у них контакты вероятнее живые.
+
+    Пустые карточки (без людей и без контактов) не отдаются: это следы
+    таймаутов, а не лиды.
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
+            "       r.created_at,"
+            "       (SELECT COUNT(*) FROM people p WHERE p.company_id = c.id) AS people,"
+            "       (SELECT COUNT(*) FROM channels ch JOIN people p ON ch.person_id = p.id"
+            "          WHERE p.company_id = c.id AND ch.is_valid = 1 AND ch.guessed = 0) AS contacts"
+            " FROM companies c JOIN runs r ON c.run_id = r.id"
+            " WHERE r.status = 'done' AND c.domain <> ''"
+            " ORDER BY r.created_at DESC, c.id DESC"
+        ).fetchall()
+
+    tokens = _query_tokens(query)
+    seen: set[str] = set()
+    out: list[dict] = []
+    for row in rows:
+        domain = (row["domain"] or "").lower()
+        if domain in seen:
+            continue
+        seen.add(domain)
+        if not row["people"] and not row["contacts"]:
+            continue
+        if not _row_matches(row, tokens):
+            continue
+        item = dict(row)
+        item["age_days"] = round(_age_days(row["created_at"]), 2)
+        item["age_text"] = _age_text(row["created_at"])
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out

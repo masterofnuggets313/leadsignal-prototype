@@ -192,6 +192,42 @@ def main() -> int:
     checks.append(("пустой набор решений ничего не трогает",
                    store.apply_verdicts_to_company(copy_id, {}) == (0, 0)))
 
+    print("\n[выдача из базы без сбора]")
+    fresh_db()
+    r1 = make_run(days_ago(3))
+    seed_company(r1, domain="acme.ru", name="Acme")
+    seed_company(r1, domain="other.ru", name="Другая")
+    # повторная строка того же домена в другом прогоне не должна дать дубль
+    r2 = make_run(days_ago(1))
+    seed_company(r2, domain="acme.ru", name="Acme")
+    with store.connect() as conn:
+        # Отрасль проставляем всем снимкам домена: в жизни её копирует
+        # переиспользование, а здесь строки созданы напрямую.
+        conn.execute("UPDATE companies SET industry = 'digital-агентство' WHERE domain = 'acme.ru'")
+        conn.execute("UPDATE companies SET industry = 'фармацевтика' WHERE domain = 'other.ru'")
+
+    rows = store.list_base_companies(limit=10)
+    checks.append(("по одной строке на домен", len(rows) == 2))
+    checks.append(("самый свежий прогон первым", rows[0]["domain"] == "acme.ru"))
+    checks.append(("возраст посчитан", "age_text" in rows[0]))
+    checks.append(("контакты посчитаны", rows[0]["contacts"] >= 1))
+
+    only_digital = store.list_base_companies(limit=10, query="digital агентство")
+    checks.append(("фильтр по отрасли работает", len(only_digital) == 1 and only_digital[0]["domain"] == "acme.ru"))
+    checks.append(("фильтр по нише не находит чужое", store.list_base_companies(limit=10, query="фарма")[0]["domain"] == "other.ru"))
+    checks.append(("пустой запрос не фильтрует", len(store.list_base_companies(limit=10, query="")) == 2))
+    checks.append(("регистр не важен", len(store.list_base_companies(limit=10, query="ACME")) == 1))
+    checks.append(("несовпадающий запрос даёт пусто", store.list_base_companies(limit=10, query="нефтегаз") == []))
+    checks.append(("лимит соблюдается", len(store.list_base_companies(limit=1)) == 1))
+
+    empty_run = make_run(days_ago(1))
+    empty_signal = ListSignal(company="Пустая", area="Москва")
+    empty_id = store.add_company(empty_run, empty_signal, None)
+    with store.connect() as conn:
+        conn.execute("UPDATE companies SET domain = 'void.ru' WHERE id = ?", (empty_id,))
+    checks.append(("пустые карточки не отдаются",
+                   all(r["domain"] != "void.ru" for r in store.list_base_companies(limit=10))))
+
     print("\n[что накоплено в базе]")
     fresh_db()
     r1 = make_run(days_ago(1))

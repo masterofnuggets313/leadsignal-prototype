@@ -649,10 +649,12 @@ function closeDrawer() {
 
 /* ---------------- запуск ---------------- */
 
-async function startRun(event) {
+async function startRun(event, mode = "auto") {
   event.preventDefault();
   const btn = $("runBtn");
+  const baseBtn = $("baseBtn");
   btn.disabled = true;
+  if (baseBtn) baseBtn.disabled = true;
 
   const payload = {
     query: $("query").value.trim(),
@@ -660,14 +662,17 @@ async function startRun(event) {
     pages: Number($("pages").value),
     min_strength: $("strength").value,
     limit: Number($("limit").value),
+    mode,
   };
   if (payload.query.length < 2) {
     btn.disabled = false;
+    if (baseBtn) baseBtn.disabled = false;
     return;
   }
 
   $("progress").classList.remove("hidden");
-  $("progressText").textContent = "Создаю прогон…";
+  $("progressText").textContent =
+    mode === "base" ? "Беру из базы, внешние API не трогаю…" : "Создаю прогон…";
   $("leadsTable").classList.add("hidden");
   $("empty").classList.add("hidden");
 
@@ -689,6 +694,7 @@ function startPolling(runId) {
   if (state.pollTimer) clearInterval(state.pollTimer);
   $("progress").classList.remove("hidden");
   $("runBtn").disabled = true;
+  if ($("baseBtn")) $("baseBtn").disabled = true;
 
   const tick = async () => {
     try {
@@ -701,6 +707,7 @@ function startPolling(runId) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
       $("runBtn").disabled = false;
+      if ($("baseBtn")) $("baseBtn").disabled = false;
       $("progress").classList.add("hidden");
 
       if (data.run.status === "error") {
@@ -713,6 +720,7 @@ function startPolling(runId) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
       $("runBtn").disabled = false;
+      if ($("baseBtn")) $("baseBtn").disabled = false;
       $("progressText").textContent = `Ошибка: ${e.message}`;
     }
   };
@@ -742,6 +750,11 @@ function escapeHtml(value) {
 }
 
 $("searchForm").addEventListener("submit", startRun);
+if ($("baseBtn")) {
+  // «Из базы» — не отправка формы, а отдельный режим: показать накопленное,
+  // ничего не опрашивая. Поэтому event передаём вручную.
+  $("baseBtn").addEventListener("click", (event) => startRun(event, "base"));
+}
 $("dClose").addEventListener("click", closeDrawer);
 $("overlay").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (e) => {

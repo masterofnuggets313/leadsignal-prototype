@@ -139,6 +139,21 @@ body {
 .search button:hover:not(:disabled) { background: #3d7ce8; }
 .search button:disabled { background: var(--accent-dim); color: var(--dim); cursor: default; }
 
+/* Вторая кнопка — «Из базы». Вторичное действие не должно спорить с главным:
+   заливка только у «Собрать». */
+.search button.ghost {
+  background: transparent;
+  border: 1px solid var(--border-2);
+  color: var(--muted);
+  font-weight: 500;
+}
+.search button.ghost:hover:not(:disabled) {
+  background: var(--panel-2);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.search button.ghost:disabled { background: transparent; color: var(--dim); }
+
 .progress {
   margin-top: 12px;
   display: flex;

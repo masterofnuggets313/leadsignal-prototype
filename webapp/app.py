@@ -37,6 +37,9 @@ class RunRequest(BaseModel):
     pages: int = Field(default=3, ge=1, le=10)
     min_strength: str = Field(default="warm", pattern="^(hot|warm|weak|micro)$")
     limit: int = Field(default=10, ge=1, le=40)
+    # auto — сбор с переиспользованием базы, base — только выдача из базы,
+    # collect — собрать заново, не глядя в базу.
+    mode: str = Field(default="auto", pattern="^(auto|base|collect)$")
 
 
 @app.on_event("startup")
@@ -91,6 +94,7 @@ def start_run(payload: RunRequest) -> dict:
         pages=payload.pages,
         min_strength=payload.min_strength,
         limit=payload.limit,
+        mode=payload.mode,
     )
     return {"run_id": run_id}
 

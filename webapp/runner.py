@@ -39,6 +39,7 @@ from store import (  # noqa: E402
     find_reusable,
     finish_run,
     get_verdicts,
+    list_base_companies,
 )
 
 log = logging.getLogger(__name__)
@@ -70,17 +71,51 @@ def collect(
     min_strength: str = "warm",
     limit: int = 12,
     depth: int = 40,
+    mode: str = "auto",
 ) -> None:
-    """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона."""
+    """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона.
+
+    mode:
+      auto    — как настроено в конфиге (сбор + переиспользование базы);
+      base    — только выдача из накопленной базы, без единого внешнего вызова;
+      collect — собрать заново, игнорируя базу (проверка самого сбора).
+    """
     try:
         cfg = load_config()
         # Сколько дней карточка считается свежей. 0 — выключить переиспользование
         # и всегда собирать заново (нужно, когда проверяем сам сбор).
         base_cfg = cfg.get("base") or {}
         reuse_ttl = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
+        if mode == "collect":
+            reuse_ttl = 0
         # Откуда берутся компании. hh отдаёт 451 с зарубежного IP, поэтому на
         # VPS работает список; сигнальный режим остаётся для российской машины.
         source = (cfg.get("sources") or {}).get("signals") or "hh"
+
+        # «Показать из базы»: ни hh, ни сайтов, ни Telegram. Ровно тот случай,
+        # когда десять клиентов просят одно и то же — все получают один список.
+        if mode == "base" or source == "base":
+            rows = list_base_companies(limit=limit, query=query)
+            if not rows:
+                finish_run(
+                    run_id,
+                    "error",
+                    "в базе нет компаний под этот запрос — сначала собери "
+                    "(кнопка «Собрать» или signals: list)",
+                )
+                return
+            progress(run_id, f"Из базы: {len(rows)} компаний. Ничего не опрашиваю…")
+            manual = get_verdicts()
+            for index, row in enumerate(rows, start=1):
+                note = f"из базы: проверено {row['age_text']}"
+                company_id = clone_company(row["id"], run_id, None, note=note)
+                apply_verdicts_to_company(company_id, manual)
+                progress(
+                    run_id,
+                    f"[{index}/{len(rows)}] {row['name']}: из базы, {row['age_text']}",
+                )
+            finish_run(run_id, "done", f"из базы: {len(rows)}, собрано заново: 0")
+            return
 
         if source == "list":
             csv_path = (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
