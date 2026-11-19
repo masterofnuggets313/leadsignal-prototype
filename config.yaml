@@ -1,0 +1,56 @@
+segment: "B2B SaaS / IT-услуги"
+
+# Переиспользование уже собранного. Компания опознаётся по домену: если её
+# разбирали не позже ttl_days назад, карточка копируется в текущий прогон,
+# а сайт и Telegram не дёргаются. 0 — всегда собирать заново.
+base:
+  enabled: true
+  ttl_days: 14
+
+limits:
+  max_companies: 100
+  team_pages_per_site: 4
+  http_timeout: 12
+  request_delay: 1.0
+  max_candidates_per_company: 25
+
+sources:
+  website: true
+  # Источник данных о юрлице. dadata — рабочий, kontur — заготовка
+  # (см. leadgen/providers.py), fixture — без сети, off — не искать.
+  egrul: dadata        # dadata | kontur | fixture | off
+  email_patterns: true
+  telegram: true
+  social: true         # vk, github, habr и прочие со страниц
+  profiles: true       # читать сам профиль: имя + компания в тексте
+  websearch: true      # поиск профилей по ФИО (нужен адрес без капчи)
+  render: true         # headless-браузер, если GET отдал заглушку
+  userbot: true        # поиск личного Telegram по ФИО (нужна сессия Telethon)
+  # hh.ru отдаёт 451 с зарубежного IP, а Telegram недоступен с российского.
+  # Поэтому сбор идёт на российской машине, поиск людей — на машине с доступом
+  # к Telegram, и соединяются они ssh-вызовом. Формат команды:
+  #   ssh <host> /path/.venv/bin/python /path/tg_find.py
+  # Пусто — искать локально (нужна сессия Telethon на этой же машине).
+  userbot_remote: ""
+  # Сигналы: hh (нужен российский IP) или list (готовый список компаний).
+  signals: hh
+  company_list: data/companies.csv
+
+verify:
+  email_mx: true
+  email_smtp: false     # требует открытого исходящего порта 25
+  telegram_public: true
+
+scoring:
+  weights:
+    source_agreement: 0.35
+    role_match: 0.25
+    channel_validity: 0.25
+    recency: 0.15
+  min_sources_for_full_score: 2
+  score_cap_below_min_sources: 0.5
+  accept_threshold: 0.7
+
+llm:
+  enabled: false
+  model: ""

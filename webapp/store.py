@@ -1,0 +1,874 @@
+"""Хранилище прототипа: SQLite, схема и запросы.
+
+Почему SQLite, а не Postgres: прототип запускается одной командой на ноутбуке,
+без docker и без пароля. Схема при этом уже продуктовая — при переезде на
+Postgres меняется строка подключения, а не модель данных.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent / "data.sqlite3"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    query           TEXT NOT NULL,
+    area            TEXT NOT NULL,
+    pages           INTEGER NOT NULL,
+    min_strength    TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    note            TEXT DEFAULT '',
+    created_at      TEXT NOT NULL,
+    finished_at     TEXT DEFAULT '',
+    companies_total INTEGER DEFAULT 0,
+    people_total    INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS companies (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id            INTEGER NOT NULL REFERENCES runs(id),
+    name              TEXT NOT NULL,
+    domain            TEXT DEFAULT '',
+    industry          TEXT DEFAULT '',
+    size              TEXT DEFAULT '',
+    rating            REAL,
+    rating_count      INTEGER,
+    total_open        INTEGER,
+    trigger_vacancies INTEGER DEFAULT 0,
+    trigger_share     REAL,
+    strength          TEXT DEFAULT '',
+    employer_id       TEXT DEFAULT '',
+    site_url          TEXT DEFAULT '',
+    vacancy_url       TEXT DEFAULT '',
+    address           TEXT DEFAULT '',
+    accredited_it     INTEGER DEFAULT 0,
+    roles             TEXT DEFAULT '',
+    profile_ok        INTEGER DEFAULT 0,
+    inn               TEXT DEFAULT '',
+    legal_name        TEXT DEFAULT '',
+    legal_status      TEXT DEFAULT '',
+    director_name     TEXT DEFAULT '',
+    director_post     TEXT DEFAULT '',
+    entity_confirmed  INTEGER DEFAULT 0,
+    egrul_note        TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS people (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id     INTEGER NOT NULL REFERENCES companies(id),
+    full_name      TEXT NOT NULL,
+    role           TEXT DEFAULT '',
+    role_class     TEXT DEFAULT 'unknown',
+    score          REAL DEFAULT 0,
+    verdict        TEXT DEFAULT 'no',
+    sources_agree  INTEGER DEFAULT 0,
+    reasons        TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS company_channels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    kind        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    source_kind TEXT DEFAULT '',
+    source_url  TEXT DEFAULT '',
+    is_valid    INTEGER DEFAULT 0,
+    strength    INTEGER DEFAULT 0,
+    check_note  TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id    INTEGER NOT NULL REFERENCES people(id),
+    kind         TEXT NOT NULL,
+    value        TEXT NOT NULL,
+    source_kind  TEXT DEFAULT '',
+    source_url   TEXT DEFAULT '',
+    is_valid     INTEGER DEFAULT 0,
+    guessed      INTEGER DEFAULT 0,
+    strength     INTEGER DEFAULT 0,
+    check_note   TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id   INTEGER NOT NULL REFERENCES people(id),
+    source_kind TEXT DEFAULT '',
+    url         TEXT DEFAULT '',
+    quote       TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS statuses (
+    company_id INTEGER PRIMARY KEY REFERENCES companies(id),
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS arbiter_verdicts (
+    company_id    INTEGER PRIMARY KEY REFERENCES companies(id),
+    chosen_person TEXT DEFAULT '',
+    role_fit      TEXT DEFAULT '',
+    verdict       TEXT NOT NULL,
+    confidence    REAL DEFAULT 0,
+    reasoning     TEXT DEFAULT '',
+    citations     TEXT DEFAULT '',
+    best_channel  TEXT DEFAULT '',
+    next_step     TEXT DEFAULT '',
+    model         TEXT DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channel_verdicts (
+    kind       TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    person_name TEXT DEFAULT '',
+    company    TEXT DEFAULT '',
+    verdict    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_companies_run ON companies(run_id);
+CREATE INDEX IF NOT EXISTS idx_people_company ON people(company_id);
+CREATE INDEX IF NOT EXISTS idx_channels_person ON channels(person_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_person ON evidence(person_id);
+"""
+
+STATUS_LABELS = {
+    "new": "Новый",
+    "queued": "В очереди",
+    "contacted": "Написали",
+    "replied": "Ответил",
+    "meeting": "Встреча",
+    "rejected": "Не подходит",
+}
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db() -> None:
+    with connect() as conn:
+        conn.executescript(SCHEMA)
+        _ensure_columns(conn)
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """Досыпать колонки, появившиеся после первых прогонов.
+
+    SQLite не умеет `ADD COLUMN IF NOT EXISTS`, а база на VPS уже с данными —
+    пересоздавать её ради одной колонки нельзя.
+    """
+    have = {row[1] for row in conn.execute("PRAGMA table_info(companies)")}
+    if "reuse_note" not in have:
+        conn.execute("ALTER TABLE companies ADD COLUMN reuse_note TEXT DEFAULT ''")
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def create_run(query: str, area: str, pages: int, min_strength: str) -> int:
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO runs (query, area, pages, min_strength, status, created_at)"
+            " VALUES (?, ?, ?, ?, 'running', ?)",
+            (query, area, pages, min_strength, _now()),
+        )
+        return int(cur.lastrowid)
+
+
+def finish_run(run_id: int, status: str, note: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE runs SET status = ?, note = ?, finished_at = ?,"
+            " companies_total = (SELECT COUNT(*) FROM companies WHERE run_id = ?),"
+            " people_total = (SELECT COUNT(*) FROM people p JOIN companies c"
+            "   ON p.company_id = c.id WHERE c.run_id = ?)"
+            " WHERE id = ?",
+            (status, note, _now(), run_id, run_id, run_id),
+        )
+
+
+def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
+                company_channels=None) -> int:
+    """Компания = сигнал найма + профиль работодателя + юрлицо из ЕГРЮЛ."""
+    roles = "; ".join(signal.roles[:5]) if signal.roles else ""
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO companies (run_id, name, domain, industry, size, rating,"
+            " rating_count, total_open, trigger_vacancies, trigger_share, strength,"
+            " employer_id, site_url, vacancy_url, address, accredited_it, roles, profile_ok,"
+            " inn, legal_name, legal_status, director_name, director_post,"
+            " entity_confirmed, egrul_note)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                (profile.name if profile and profile.name else signal.company),
+                (profile.domain if profile else ""),
+                ("; ".join(profile.industries[:2]) if profile else ""),
+                (profile.size_category if profile else ""),
+                (profile.rating if profile else None),
+                (profile.rating_count if profile else None),
+                signal.total_open,
+                signal.vacancies,
+                signal.trigger_share,
+                signal.strength,
+                signal.employer_id,
+                (profile.site_url if profile else ""),
+                signal.sample_vacancy_url,
+                (profile.address if profile else ""),
+                1 if (profile and profile.accredited_it) else 0,
+                roles,
+                1 if profile else 0,
+                (party.inn if party else ""),
+                (party.short_name or party.name) if party else "",
+                (party.status if party else ""),
+                (party.director_person if party else ""),
+                (party.director_post if party else ""),
+                1 if (party and party.confirmed_by_inn) else 0,
+                egrul_note,
+            ),
+        )
+        company_id = int(cur.lastrowid)
+        for channel in company_channels or []:
+            conn.execute(
+                "INSERT INTO company_channels (company_id, kind, value, source_kind,"
+                " source_url, is_valid, strength, check_note) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    company_id,
+                    channel.kind,
+                    channel.value,
+                    channel.source_kind,
+                    channel.source_url,
+                    1 if channel.is_valid else 0,
+                    channel.strength,
+                    channel.check_note,
+                ),
+            )
+        return company_id
+
+
+def add_person(company_id: int, person, resolution) -> int:
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO people (company_id, full_name, role, role_class, score,"
+            " verdict, sources_agree, reasons) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                company_id,
+                person.full_name,
+                person.role,
+                person.role_class,
+                round(resolution.score, 3),
+                resolution.verdict,
+                resolution.sources_agree,
+                "; ".join(resolution.reasons),
+            ),
+        )
+        person_id = int(cur.lastrowid)
+
+        for channel in person.channels:
+            conn.execute(
+                "INSERT INTO channels (person_id, kind, value, source_kind, source_url,"
+                " is_valid, guessed, strength, check_note) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    person_id,
+                    channel.kind,
+                    channel.value,
+                    channel.source_kind,
+                    channel.source_url,
+                    1 if channel.is_valid else 0,
+                    1 if channel.guessed else 0,
+                    channel.strength,
+                    channel.check_note,
+                ),
+            )
+
+        for item in person.evidence:
+            conn.execute(
+                "INSERT INTO evidence (person_id, source_kind, url, quote)"
+                " VALUES (?,?,?,?)",
+                (person_id, item.source_kind, item.url, item.quote),
+            )
+        return person_id
+
+
+def list_runs() -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_run(run_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def latest_run_id() -> int | None:
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+    return int(row["id"]) if row else None
+
+
+LEAD_SQL = """
+SELECT
+    c.id, c.name, c.domain, c.industry, c.size, c.rating, c.rating_count,
+    c.total_open, c.trigger_vacancies, c.trigger_share, c.strength,
+    c.employer_id, c.site_url, c.vacancy_url, c.address, c.accredited_it,
+    c.roles, c.profile_ok,
+    c.inn, c.legal_name, c.legal_status, c.director_name, c.director_post,
+    c.entity_confirmed, c.egrul_note, c.reuse_note,
+    p.id            AS person_id,
+    p.full_name     AS person,
+    p.role          AS role,
+    p.role_class    AS role_class,
+    p.score         AS score,
+    p.verdict       AS verdict,
+    p.sources_agree AS sources_agree,
+    p.reasons       AS reasons,
+    (SELECT COUNT(*) FROM channels ch WHERE ch.person_id = p.id)                AS channels_total,
+    (SELECT COUNT(*) FROM channels ch WHERE ch.person_id = p.id AND ch.is_valid = 1
+        AND ch.guessed = 0)                                                     AS channels_valid,
+    (SELECT COUNT(*) FROM channels ch WHERE ch.person_id = p.id AND ch.is_valid = 1
+        AND ch.guessed = 1)                                                     AS channels_guess,
+    (SELECT ch.kind FROM channels ch WHERE ch.person_id = p.id AND ch.is_valid = 1
+        ORDER BY CASE ch.kind WHEN 'telegram' THEN 0 ELSE 1 END LIMIT 1)         AS best_kind,
+    (SELECT ch.value FROM channels ch WHERE ch.person_id = p.id AND ch.is_valid = 1
+        ORDER BY CASE ch.kind WHEN 'telegram' THEN 0 ELSE 1 END LIMIT 1)         AS best_value,
+    (SELECT s.value FROM statuses s WHERE s.company_id = c.id)                   AS status,
+    (SELECT cc.value FROM company_channels cc WHERE cc.company_id = c.id
+        AND cc.kind = 'telegram'
+        ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_tg,
+    (SELECT cc.value FROM company_channels cc WHERE cc.company_id = c.id
+        AND cc.kind = 'email'
+        ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_mail,
+    (SELECT cc.kind FROM company_channels cc WHERE cc.company_id = c.id
+        AND cc.kind NOT IN ('telegram', 'email')
+        ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_social_kind,
+    (SELECT cc.value FROM company_channels cc WHERE cc.company_id = c.id
+        AND cc.kind NOT IN ('telegram', 'email')
+        ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_social,
+    (SELECT COUNT(*) FROM company_channels cc WHERE cc.company_id = c.id)         AS company_channels_total,
+    (SELECT a.verdict FROM arbiter_verdicts a WHERE a.company_id = c.id)          AS arbiter_verdict,
+    (SELECT a.confidence FROM arbiter_verdicts a WHERE a.company_id = c.id)       AS arbiter_confidence,
+    (SELECT a.chosen_person FROM arbiter_verdicts a WHERE a.company_id = c.id)    AS arbiter_person,
+    (SELECT COUNT(*) FROM evidence e WHERE e.person_id = p.id
+        AND e.source_kind = 'egrul')                                             AS egrul_evidence
+FROM companies c
+LEFT JOIN people p ON p.company_id = c.id
+    AND p.id = (SELECT id FROM people WHERE company_id = c.id
+                ORDER BY score DESC, id ASC LIMIT 1)
+WHERE c.run_id = ?
+ORDER BY
+    CASE c.strength WHEN 'hot' THEN 0 WHEN 'warm' THEN 1 WHEN 'unverified' THEN 2
+         WHEN 'weak' THEN 3 WHEN 'micro' THEN 4 WHEN 'enterprise' THEN 5 ELSE 6 END,
+    c.trigger_vacancies DESC,
+    c.total_open DESC
+"""
+
+
+def list_leads(run_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(LEAD_SQL, (run_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_lead(company_id: int) -> dict | None:
+    with connect() as conn:
+        company = conn.execute(
+            "SELECT * FROM companies WHERE id = ?", (company_id,)
+        ).fetchone()
+        if not company:
+            return None
+        people = conn.execute(
+            "SELECT * FROM people WHERE company_id = ? ORDER BY score DESC",
+            (company_id,),
+        ).fetchall()
+        result_people = []
+        for person in people:
+            channels = conn.execute(
+                "SELECT * FROM channels WHERE person_id = ?"
+                " ORDER BY is_valid DESC, strength DESC",
+                (person["id"],),
+            ).fetchall()
+            evidence = conn.execute(
+                "SELECT * FROM evidence WHERE person_id = ?", (person["id"],)
+            ).fetchall()
+            item = dict(person)
+            item["channels"] = [dict(c) for c in channels]
+            item["evidence"] = [dict(e) for e in evidence]
+            result_people.append(item)
+        status = conn.execute(
+            "SELECT value FROM statuses WHERE company_id = ?", (company_id,)
+        ).fetchone()
+        company_channels = conn.execute(
+            "SELECT * FROM company_channels WHERE company_id = ?"
+            " ORDER BY is_valid DESC, strength DESC, id ASC",
+            (company_id,),
+        ).fetchall()
+    data = dict(company)
+    data["people"] = result_people
+    data["company_channels"] = [dict(c) for c in company_channels]
+    data["arbiter"] = get_arbiter(company_id)
+    data["status"] = status["value"] if status else "new"
+    return data
+
+
+def save_arbiter(company_id: int, verdict: dict, model: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO arbiter_verdicts (company_id, chosen_person, role_fit, verdict,"
+            " confidence, reasoning, citations, best_channel, next_step, model, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(company_id) DO UPDATE SET"
+            " chosen_person = excluded.chosen_person, role_fit = excluded.role_fit,"
+            " verdict = excluded.verdict, confidence = excluded.confidence,"
+            " reasoning = excluded.reasoning, citations = excluded.citations,"
+            " best_channel = excluded.best_channel, next_step = excluded.next_step,"
+            " model = excluded.model, created_at = excluded.created_at",
+            (
+                company_id,
+                verdict.get("chosen_person") or "",
+                verdict.get("role_fit") or "",
+                verdict.get("verdict") or "unknown",
+                float(verdict.get("confidence") or 0),
+                verdict.get("reasoning") or "",
+                json.dumps(verdict.get("citations") or [], ensure_ascii=False),
+                verdict.get("best_channel") or "",
+                verdict.get("next_step") or "",
+                model,
+                _now(),
+            ),
+        )
+
+
+def get_arbiter(company_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM arbiter_verdicts WHERE company_id = ?", (company_id,)
+        ).fetchone()
+    if not row:
+        return None
+    data = dict(row)
+    try:
+        data["citations"] = json.loads(data.get("citations") or "[]")
+    except json.JSONDecodeError:
+        data["citations"] = []
+    return data
+
+
+def set_status(company_id: int, value: str) -> None:
+    if value not in STATUS_LABELS:
+        raise ValueError(f"неизвестный статус: {value}")
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO statuses (company_id, value, updated_at) VALUES (?,?,?)"
+            " ON CONFLICT(company_id) DO UPDATE SET value = excluded.value,"
+            " updated_at = excluded.updated_at",
+            (company_id, value, _now()),
+        )
+
+
+def stats(run_id: int) -> dict:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS companies,"
+            " SUM(CASE WHEN domain <> '' THEN 1 ELSE 0 END) AS with_domain,"
+            " SUM(CASE WHEN entity_confirmed = 1 THEN 1 ELSE 0 END) AS entity_confirmed,"
+            " SUM(CASE WHEN director_name <> '' THEN 1 ELSE 0 END) AS with_director,"
+            " SUM(trigger_vacancies) AS trigger_total"
+            " FROM companies WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        people = conn.execute(
+            "SELECT COUNT(*) AS people,"
+            " SUM(CASE WHEN p.verdict = 'yes' THEN 1 ELSE 0 END) AS confirmed_leads"
+            " FROM people p JOIN companies c"
+            " ON p.company_id = c.id WHERE c.run_id = ?",
+            (run_id,),
+        ).fetchone()
+        channels = conn.execute(
+            "SELECT"
+            " SUM(CASE WHEN ch.is_valid = 1 AND ch.guessed = 0 THEN 1 ELSE 0 END) AS confirmed,"
+            " SUM(CASE WHEN ch.is_valid = 1 AND ch.guessed = 1 THEN 1 ELSE 0 END) AS guessed"
+            " FROM channels ch JOIN people p ON ch.person_id = p.id"
+            " JOIN companies c ON p.company_id = c.id WHERE c.run_id = ?",
+            (run_id,),
+        ).fetchone()
+        company_tg = conn.execute(
+            "SELECT"
+            " COUNT(DISTINCT CASE WHEN cc.kind = 'telegram' THEN cc.company_id END) AS tg,"
+            " COUNT(DISTINCT CASE WHEN cc.kind = 'email' THEN cc.company_id END) AS mail,"
+            " COUNT(DISTINCT CASE WHEN cc.kind NOT IN ('telegram','email')"
+            "   THEN cc.company_id END) AS social"
+            " FROM company_channels cc JOIN companies c ON cc.company_id = c.id"
+            " WHERE c.run_id = ?",
+            (run_id,),
+        ).fetchone()
+        marked = conn.execute(
+            "SELECT SUM(CASE WHEN verdict = 'yes' THEN 1 ELSE 0 END) AS yes,"
+            " SUM(CASE WHEN verdict = 'no' THEN 1 ELSE 0 END) AS no"
+            " FROM channel_verdicts"
+        ).fetchone()
+    return {
+        "companies": row["companies"] or 0,
+        "with_domain": row["with_domain"] or 0,
+        "entity_confirmed": row["entity_confirmed"] or 0,
+        "with_director": row["with_director"] or 0,
+        "trigger_total": row["trigger_total"] or 0,
+        "people": people["people"] or 0,
+        "confirmed_leads": people["confirmed_leads"] or 0,
+        "channels_confirmed": channels["confirmed"] or 0,
+        "channels_guessed": channels["guessed"] or 0,
+        "company_tg": company_tg["tg"] or 0,
+        "company_mail": company_tg["mail"] or 0,
+        "company_social": company_tg["social"] or 0,
+        "marked_yes": marked["yes"] or 0,
+        "marked_no": marked["no"] or 0,
+    }
+
+
+def save_verdict(kind: str, value: str, verdict: str, person_name: str = "",
+                 company: str = "") -> None:
+    """Запомнить ручное решение по каналу. Повторное решение перезаписывает."""
+    if verdict not in ("yes", "no"):
+        raise ValueError(f"неизвестное решение: {verdict}")
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO channel_verdicts (kind, value, person_name, company, verdict, created_at)"
+            " VALUES (?,?,?,?,?,?)"
+            " ON CONFLICT(kind, value) DO UPDATE SET"
+            " verdict = excluded.verdict,"
+            " person_name = excluded.person_name,"
+            " company = excluded.company,"
+            " created_at = excluded.created_at",
+            (
+                (kind or "").strip().lower(),
+                # Значение приводится к нижнему регистру уже при записи: иначе
+                # `@Sergey_Shulyak` и `@sergey_shulyak` легли бы двумя строками,
+                # и PRIMARY KEY перестал бы защищать от двойного решения.
+                (value or "").strip().lstrip("@").lower(),
+                person_name,
+                company,
+                verdict,
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+
+
+def get_verdicts() -> dict[tuple[str, str], str]:
+    """Все решения: {(тип, значение): 'yes'|'no'}."""
+    with connect() as conn:
+        rows = conn.execute("SELECT kind, value, verdict FROM channel_verdicts").fetchall()
+    return {(r["kind"], r["value"].lower()): r["verdict"] for r in rows}
+
+
+def precision_by_source() -> list[dict]:
+    """Точность каждого источника: сколько его находок человек признал «тем».
+
+    Это и есть цифра, за которую платят. «Юзербот по ФИО» и «телефон с сайта»
+    дают контакты разного качества, и пока они свалены в один котёл, непонятно,
+    что масштабировать. Считается по размеченным каналам: «не тот» — ошибка
+    источника, «тот» — попадание.
+
+    Один аккаунт может быть найден двумя источниками (юзербот и телефон с
+    сайта). Такой канал засчитывается обоим: каждый из них действительно его
+    нашёл. Поэтому сумма по источникам может быть больше числа решений.
+    """
+    with connect() as conn:
+        verdicts = conn.execute("SELECT kind, value, verdict FROM channel_verdicts").fetchall()
+        if not verdicts:
+            return []
+        rows = conn.execute(
+            # Каналы лежат в двух таблицах: личные (channels) и контакты
+            # компании (company_channels). Если смотреть только в первую,
+            # все решения по общим контактам падают в «источник неизвестен»
+            # и отчёт врёт в сторону нуля.
+            "SELECT kind, lower(ltrim(value, '@')) AS val, source_kind FROM channels"
+            " UNION "
+            "SELECT kind, lower(ltrim(value, '@')) AS val, source_kind FROM company_channels"
+        ).fetchall()
+
+    origins: dict[tuple[str, str], set[str]] = {}
+    for row in rows:
+        origins.setdefault((row["kind"], row["val"]), set()).add(row["source_kind"] or "?")
+
+    tally: dict[str, dict[str, int]] = {}
+    for row in verdicts:
+        key = (row["kind"], row["value"])
+        # Канал мог не сохраниться в базу (например, его нашли и сразу сняли),
+        # тогда источник неизвестен, но решение всё равно надо учесть.
+        for source in origins.get(key) or {"?"}:
+            bucket = tally.setdefault(source, {"yes": 0, "no": 0})
+            bucket[row["verdict"]] += 1
+
+    out = []
+    for source, counts in tally.items():
+        total = counts["yes"] + counts["no"]
+        out.append({
+            "source": source,
+            "yes": counts["yes"],
+            "no": counts["no"],
+            "total": total,
+            "precision": round(counts["yes"] / total, 3) if total else 0.0,
+        })
+    # Сначала то, что чаще подтверждается: с этого и надо начинать масштабирование.
+    out.sort(key=lambda item: (-item["precision"], -item["total"]))
+    return out
+
+
+# --------------------------------------------------------------------------
+# База вместо повторного сбора
+# --------------------------------------------------------------------------
+#
+# До этого места каждый прогон писал новые строки: одна и та же компания
+# попадала в базу столько раз, сколько раз её собирали. На прогонах с 1 по 14
+# набралось 98 строк компаний при 26 уникальных доменах — то есть база была
+# журналом прогонов, а не базой.
+#
+# Здесь компания опознаётся по домену, а свежесть считается по времени прогона,
+# в котором её последний раз проверяли. Если карточка моложе TTL, её не собирают
+# заново, а копируют в текущий прогон: клиент видит готовый контакт, а запросы
+# в Telegram и обход сайта не тратятся.
+
+
+def _age_days(created_at: str) -> float:
+    try:
+        when = datetime.fromisoformat(str(created_at))
+    except (TypeError, ValueError):
+        return 1e9
+    return (datetime.now() - when).total_seconds() / 86400.0
+
+
+def _age_text(created_at: str) -> str:
+    days = _age_days(created_at)
+    if days < 0:
+        return "только что"
+    if days < 1:
+        hours = int(days * 24)
+        return "только что" if hours < 1 else f"{hours} ч. назад"
+    return f"{int(days)} дн. назад"
+
+
+def find_reusable(domain: str, name: str, ttl_days: int) -> dict | None:
+    """Свежая карточка этой компании из прошлых прогонов, если она есть.
+
+    Ищем по домену: он устойчивее названия («ООО «Ромашка»» и «Ромашка» — одна
+    компания). Название — запасной ключ для компаний без домена.
+    """
+    if ttl_days <= 0:
+        return None
+    domain = (domain or "").strip().lower()
+    name = (name or "").strip()
+    if not domain and not name:
+        return None
+
+    with connect() as conn:
+        if domain:
+            row = conn.execute(
+                "SELECT c.id, c.name, c.run_id, r.created_at FROM companies c"
+                " JOIN runs r ON c.run_id = r.id"
+                " WHERE lower(c.domain) = ? AND r.status = 'done'"
+                " ORDER BY r.created_at DESC, c.id DESC LIMIT 1",
+                (domain,),
+            ).fetchone()
+        else:
+            # Сравнение имён делаем в Python: SQLite `lower()` без ICU не знает
+            # кириллицы, и `lower('Ромашка')` возвращает то же самое — поиск
+            # по названию молча не находил ничего.
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.run_id, r.created_at FROM companies c"
+                " JOIN runs r ON c.run_id = r.id"
+                " WHERE (c.domain = '' OR c.domain IS NULL) AND r.status = 'done'"
+                " ORDER BY r.created_at DESC, c.id DESC"
+            ).fetchall()
+            wanted = name.strip().lower()
+            row = next((r for r in rows if (r["name"] or "").strip().lower() == wanted), None)
+
+    if not row:
+        return None
+    days = _age_days(row["created_at"])
+    if days > ttl_days:
+        return None
+
+    # Пустую карточку переиспользовать нельзя. Если в прошлый раз сайт отдал
+    # таймаут, «свежая» пустота закрепила бы сбой на две недели: компания
+    # навсегда осталась бы без контактов, хотя со второй попытки они есть.
+    with connect() as conn:
+        filled = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM people WHERE company_id = ?) AS people,"
+            "       (SELECT COUNT(*) FROM company_channels WHERE company_id = ?) AS channels",
+            (row["id"], row["id"]),
+        ).fetchone()
+    if not filled["people"] and not filled["channels"]:
+        return None
+
+    return {
+        "company_id": row["id"],
+        "run_id": row["run_id"],
+        "name": row["name"],
+        "created_at": row["created_at"],
+        "age_days": round(days, 2),
+        "age_text": _age_text(row["created_at"]),
+        "people": filled["people"],
+        "channels": filled["channels"],
+    }
+
+
+def clone_company(src_id: int, run_id: int, signal=None, note: str = "") -> int:
+    """Скопировать карточку компании в текущий прогон.
+
+    Копия, а не ссылка: у прогона свой сигнал найма и своя дата, а карточка
+    должна остаться неизменной — иначе правка сегодняшнего прогона перепишет
+    историю прошлого, по которой уже отдавали контакты.
+    """
+    with connect() as conn:
+        src = conn.execute("SELECT * FROM companies WHERE id = ?", (src_id,)).fetchone()
+        if not src:
+            raise ValueError(f"компания {src_id} не найдена")
+
+        data = {key: src[key] for key in src.keys()}
+        data.pop("id", None)
+        data["run_id"] = run_id
+        data["reuse_note"] = note
+        if signal is not None:
+            # Сигнал найма — сегодняшний: компания попала в прогон по новой
+            # причине, и показывать причину прошлого прогона неправильно.
+            data["strength"] = signal.strength
+            data["trigger_vacancies"] = signal.vacancies
+            data["total_open"] = signal.total_open
+            data["trigger_share"] = signal.trigger_share
+            data["employer_id"] = signal.employer_id
+            if signal.roles:
+                data["roles"] = "; ".join(signal.roles[:5])
+
+        cols = ", ".join(data)
+        marks = ", ".join("?" for _ in data)
+        cur = conn.execute(f"INSERT INTO companies ({cols}) VALUES ({marks})", tuple(data.values()))
+        new_id = int(cur.lastrowid)
+
+        for person in conn.execute("SELECT * FROM people WHERE company_id = ?", (src_id,)).fetchall():
+            pdata = {key: person[key] for key in person.keys()}
+            pdata.pop("id", None)
+            pdata["company_id"] = new_id
+            pcols = ", ".join(pdata)
+            pmarks = ", ".join("?" for _ in pdata)
+            pcur = conn.execute(
+                f"INSERT INTO people ({pcols}) VALUES ({pmarks})", tuple(pdata.values())
+            )
+            new_person_id = int(pcur.lastrowid)
+
+            for ch in conn.execute("SELECT * FROM channels WHERE person_id = ?", (person["id"],)).fetchall():
+                cdata = {key: ch[key] for key in ch.keys()}
+                cdata.pop("id", None)
+                cdata["person_id"] = new_person_id
+                ccols = ", ".join(cdata)
+                cm = ", ".join("?" for _ in cdata)
+                conn.execute(f"INSERT INTO channels ({ccols}) VALUES ({cm})", tuple(cdata.values()))
+
+            for ev in conn.execute("SELECT * FROM evidence WHERE person_id = ?", (person["id"],)).fetchall():
+                conn.execute(
+                    "INSERT INTO evidence (person_id, source_kind, url, quote) VALUES (?,?,?,?)",
+                    (new_person_id, ev["source_kind"], ev["url"], ev["quote"]),
+                )
+
+        for cc in conn.execute("SELECT * FROM company_channels WHERE company_id = ?", (src_id,)).fetchall():
+            cdata = {key: cc[key] for key in cc.keys()}
+            cdata.pop("id", None)
+            cdata["company_id"] = new_id
+            ccols = ", ".join(cdata)
+            cm = ", ".join("?" for _ in cdata)
+            conn.execute(f"INSERT INTO company_channels ({ccols}) VALUES ({cm})", tuple(cdata.values()))
+
+        return new_id
+
+
+def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], str]) -> tuple[int, int]:
+    """Применить ручные решения к уже сохранённой карточке.
+
+    Нужно на пути «из базы»: копия делается из прошлого прогона, а решения
+    могли появиться позже него. Без этого снятый канал вернулся бы вместе
+    с копией — то есть петля обходилась бы самым дешёвым путём.
+
+    Возвращает (снято, подтверждено).
+    """
+    if not verdicts:
+        return (0, 0)
+
+    removed = 0
+    promoted = 0
+    with connect() as conn:
+        person_ids = [
+            row[0] for row in conn.execute("SELECT id FROM people WHERE company_id = ?", (company_id,))
+        ]
+        for (kind, value), decision in verdicts.items():
+            if decision == "no":
+                for pid in person_ids:
+                    cur = conn.execute(
+                        "DELETE FROM channels WHERE person_id = ? AND kind = ?"
+                        " AND lower(ltrim(value, '@')) = ?",
+                        (pid, kind, value),
+                    )
+                    removed += cur.rowcount
+                cur = conn.execute(
+                    "DELETE FROM company_channels WHERE company_id = ? AND kind = ?"
+                    " AND lower(ltrim(value, '@')) = ?",
+                    (company_id, kind, value),
+                )
+                removed += cur.rowcount
+            else:
+                note = "подтверждено вручную"
+                for pid in person_ids:
+                    cur = conn.execute(
+                        "UPDATE channels SET strength = 2, is_valid = 1,"
+                        " check_note = CASE WHEN check_note = '' THEN ? ELSE ? || '; ' || check_note END"
+                        " WHERE person_id = ? AND kind = ? AND lower(ltrim(value, '@')) = ?",
+                        (note, note, pid, kind, value),
+                    )
+                    promoted += cur.rowcount
+                conn.execute(
+                    "UPDATE company_channels SET strength = 2, is_valid = 1"
+                    " WHERE company_id = ? AND kind = ? AND lower(ltrim(value, '@')) = ?",
+                    (company_id, kind, value),
+                )
+    return (removed, promoted)
+
+
+def base_overview() -> dict:
+    """Что уже накоплено в базе — независимо от прогонов.
+
+    Нужно, чтобы ответить на вопрос «сколько у нас есть на самом деле»,
+    а не «сколько строк мы записали».
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS companies, COUNT(DISTINCT lower(domain)) AS domains"
+            " FROM companies WHERE domain <> ''"
+        ).fetchone()
+        people = conn.execute("SELECT COUNT(DISTINCT full_name) AS people FROM people").fetchone()
+        contacts = conn.execute(
+            "SELECT COUNT(DISTINCT kind || '|' || lower(ltrim(value, '@'))) AS contacts"
+            " FROM channels WHERE is_valid = 1 AND guessed = 0"
+        ).fetchone()
+        fresh = conn.execute(
+            "SELECT COUNT(DISTINCT lower(c.domain)) AS domains FROM companies c"
+            " JOIN runs r ON c.run_id = r.id"
+            " WHERE r.status = 'done' AND c.domain <> ''"
+            "   AND r.created_at >= datetime('now', '-14 days')"
+        ).fetchone()
+    return {
+        "companies": row["companies"] or 0,
+        "domains": row["domains"] or 0,
+        "domains_fresh": fresh["domains"] or 0,
+        "people": people["people"] or 0,
+        "contacts": contacts["contacts"] or 0,
+    }

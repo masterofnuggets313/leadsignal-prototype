@@ -1,0 +1,7 @@
+{
+  "_": "Скопируй в telegram.local.json и заполни. api_id и api_hash берутся на my.telegram.org, раздел API development tools. Файл в .gitignore.",
+  "api_id": 0,
+  "api_hash": "",
+  "phone": "+7",
+  "session": "leadgen"
+}

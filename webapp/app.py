@@ -1,0 +1,193 @@
+"""Веб-приложение прототипа: FastAPI + SQLite + статический фронтенд.
+
+    python webapp/app.py            → http://127.0.0.1:8000
+    python webapp/app.py --port 8080 --reload
+
+Логика сбора живёт в runner.py и крутится в фоновом потоке; HTTP-слой только
+читает базу и запускает прогоны. Именно поэтому интерфейс не подвисает.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+ROOT = BASE.parent
+sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(ROOT))
+
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
+
+import store  # noqa: E402
+import runner  # noqa: E402
+from leadgen.pipeline import load_config  # noqa: E402
+
+app = FastAPI(title="Лидогенератор — прототип", docs_url="/api/docs")
+
+STATIC = BASE / "static"
+
+
+class RunRequest(BaseModel):
+    query: str = Field(default="руководитель отдела продаж", min_length=2, max_length=200)
+    area: str = Field(default="msk", pattern="^(msk|ru)$")
+    pages: int = Field(default=3, ge=1, le=10)
+    min_strength: str = Field(default="warm", pattern="^(hot|warm|weak|micro)$")
+    limit: int = Field(default=10, ge=1, le=40)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    store.init_db()
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "db": store.DB_PATH.name}
+
+
+@app.get("/api/runs")
+def runs() -> list[dict]:
+    return store.list_runs()
+
+
+@app.get("/api/runs/latest")
+def latest() -> dict:
+    run_id = store.latest_run_id()
+    if run_id is None:
+        return {"run": None, "stats": None}
+    run = store.get_run(run_id)
+    return {"run": run, "stats": store.stats(run_id)}
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: int) -> dict:
+    run = store.get_run(run_id)
+    if not run:
+        raise HTTPException(404, "прогон не найден")
+    return {"run": run, "stats": store.stats(run_id)}
+
+
+@app.get("/api/runs/{run_id}/leads")
+def leads(run_id: int) -> list[dict]:
+    if not store.get_run(run_id):
+        raise HTTPException(404, "прогон не найден")
+    return store.list_leads(run_id)
+
+
+@app.post("/api/runs")
+def start_run(payload: RunRequest) -> dict:
+    run_id = runner.start_in_background(
+        query=payload.query,
+        area=payload.area,
+        pages=payload.pages,
+        min_strength=payload.min_strength,
+        limit=payload.limit,
+    )
+    return {"run_id": run_id}
+
+
+@app.get("/api/leads/{company_id}")
+def lead(company_id: int) -> dict:
+    data = store.get_lead(company_id)
+    if not data:
+        raise HTTPException(404, "компания не найдена")
+    return data
+
+
+@app.get("/api/base")
+def base_state() -> dict:
+    """Что уже накоплено в базе — без привязки к конкретному прогону.
+
+    Отвечает на вопрос «сколько у нас есть на самом деле»: строк в таблице
+    компаний больше, чем компаний, потому что каждый прогон пишет свою.
+    """
+    data = store.base_overview()
+    base_cfg = (load_config().get("base") or {})
+    data["ttl_days"] = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
+    return data
+
+
+class StatusRequest(BaseModel):
+    value: str
+
+
+class VerdictRequest(BaseModel):
+    kind: str
+    value: str
+    verdict: str
+    person_name: str = ""
+    company: str = ""
+
+
+@app.post("/api/verdicts")
+def save_verdict(payload: VerdictRequest) -> JSONResponse:
+    """Ручное решение по каналу: «тот» или «не тот».
+
+    Нужно, чтобы работа не делалась дважды: «не тот» больше не показывается,
+    «тот» поднимается до подтверждённого.
+    """
+    try:
+        store.save_verdict(
+            payload.kind, payload.value, payload.verdict,
+            person_name=payload.person_name, company=payload.company,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": True, "verdict": payload.verdict})
+
+
+@app.get("/api/verdicts")
+def list_verdicts() -> dict:
+    rows = store.get_verdicts()
+    return {
+        "total": len(rows),
+        "yes": sum(1 for v in rows.values() if v == "yes"),
+        "no": sum(1 for v in rows.values() if v == "no"),
+        "precision": store.precision_by_source(),
+        "items": [{"kind": k, "value": v, "verdict": d} for (k, v), d in rows.items()],
+    }
+
+
+@app.post("/api/leads/{company_id}/status")
+def update_status(company_id: int, payload: StatusRequest) -> JSONResponse:
+    try:
+        store.set_status(company_id, payload.value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return JSONResponse({"ok": True, "status": payload.value})
+
+
+@app.get("/api/labels")
+def labels() -> dict:
+    return store.STATUS_LABELS
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+def main() -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Веб-прототип лидогенератора")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--reload", action="store_true")
+    args = parser.parse_args()
+
+    store.init_db()
+    print(f"\n  Прототип запущен: http://{args.host}:{args.port}\n")
+    uvicorn.run("app:app" if args.reload else app, host=args.host, port=args.port,
+                reload=args.reload, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

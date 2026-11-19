@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeadSignal — прототип лидогенератора</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    LeadSignal
+    <span class="badge">прототип</span>
+  </div>
+  <div id="runLabel" class="muted">загрузка…</div>
+</header>
+
+<section class="search">
+  <form id="searchForm">
+    <input type="text" id="query" value="руководитель отдела продаж"
+           placeholder="Кого ищем — роль, функция, боль" autocomplete="off">
+    <select id="area">
+      <option value="msk" selected>Москва</option>
+      <option value="ru">Россия</option>
+    </select>
+    <select id="pages">
+      <option value="2">2 страницы</option>
+      <option value="3" selected>3 страницы</option>
+      <option value="5">5 страниц</option>
+    </select>
+    <select id="strength">
+      <option value="hot">только hot</option>
+      <option value="warm" selected>от warm</option>
+      <option value="weak">от weak</option>
+    </select>
+    <select id="limit">
+      <option value="5">5 компаний</option>
+      <option value="10" selected>10 компаний</option>
+      <option value="20">20 компаний</option>
+    </select>
+    <button type="submit" id="runBtn">Собрать</button>
+  </form>
+  <div id="progress" class="progress hidden">
+    <span class="spinner"></span>
+    <span id="progressText">…</span>
+  </div>
+  <div id="baseInfo" class="base-info hidden"></div>
+</section>
+
+<section class="stats" id="stats"></section>
+
+<section class="precision hidden" id="precision"></section>
+
+<section class="table-wrap">
+  <table id="leadsTable">
+    <thead>
+      <tr>
+        <th>Компания</th>
+        <th>Сигнал</th>
+        <th>Найм</th>
+        <th>ЛПР</th>
+        <th>Score</th>
+        <th>Канал</th>
+        <th>Статус</th>
+      </tr>
+    </thead>
+    <tbody id="leadsBody"></tbody>
+  </table>
+  <div id="empty" class="empty hidden"></div>
+</section>
+
+<div id="overlay" class="overlay"></div>
+<aside id="drawer" class="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2 id="dName">—</h2>
+      <div class="sub" id="dDomain"></div>
+    </div>
+    <button class="close" id="dClose" aria-label="Закрыть">&times;</button>
+  </div>
+  <div class="drawer-body" id="dBody"></div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

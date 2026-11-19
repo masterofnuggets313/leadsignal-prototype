@@ -1,0 +1,5 @@
+{
+  "_": "Скопируй в dadata.local.json и заполни. Ключи берутся в личном кабинете dadata.ru → API-ключи. Файл в .gitignore. На сервере удобнее переменные окружения DADATA_API_KEY / DADATA_SECRET.",
+  "api_key": "",
+  "secret": ""
+}

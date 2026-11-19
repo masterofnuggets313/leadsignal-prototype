@@ -1,0 +1,224 @@
+"""Живой прогон: hh → профиль работодателя → пайплайн резолва → SQLite.
+
+Запускается в фоновом потоке, чтобы браузер не ждал две минуты в одном запросе.
+Прогресс пишется в runs.note — фронтенд его опрашивает.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+import traceback
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+sys.path.insert(0, str(HERE))
+
+from leadgen.hh import (  # noqa: E402
+    AREA_MOSCOW,
+    AREA_RUSSIA,
+    HhError,
+    employer_profile,
+    enrich_with_totals,
+    hiring_signals,
+)
+from leadgen.browser import close as close_browser  # noqa: E402
+from leadgen.companies import load_list  # noqa: E402
+from leadgen.verdicts import apply_to_resolution  # noqa: E402
+from leadgen.pipeline import Pipeline, load_config  # noqa: E402
+from leadgen.models import Company  # noqa: E402
+
+from store import (  # noqa: E402
+    add_company,
+    add_person,
+    apply_verdicts_to_company,
+    clone_company,
+    connect,
+    create_run,
+    find_reusable,
+    finish_run,
+    get_verdicts,
+)
+
+log = logging.getLogger(__name__)
+
+AREAS = {"ru": AREA_RUSSIA, "msk": AREA_MOSCOW}
+STRENGTH_RANK = {
+    "hot": 6,
+    "warm": 5,
+    "unverified": 5,
+    "weak": 3,
+    "micro": 2,
+    "enterprise": 1,
+    "agency": 0,
+    "?": 0,
+}
+
+
+def progress(run_id: int, text: str) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE runs SET note = ? WHERE id = ?", (text, run_id))
+    log.info("[run %s] %s", run_id, text)
+
+
+def collect(
+    run_id: int,
+    query: str,
+    area: str = "msk",
+    pages: int = 3,
+    min_strength: str = "warm",
+    limit: int = 12,
+    depth: int = 40,
+) -> None:
+    """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона."""
+    try:
+        cfg = load_config()
+        # Сколько дней карточка считается свежей. 0 — выключить переиспользование
+        # и всегда собирать заново (нужно, когда проверяем сам сбор).
+        base_cfg = cfg.get("base") or {}
+        reuse_ttl = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
+        # Откуда берутся компании. hh отдаёт 451 с зарубежного IP, поэтому на
+        # VPS работает список; сигнальный режим остаётся для российской машины.
+        source = (cfg.get("sources") or {}).get("signals") or "hh"
+
+        if source == "list":
+            csv_path = (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
+            pairs = load_list(csv_path)
+            if not pairs:
+                finish_run(run_id, "error", f"список компаний пуст или не найден: {csv_path}")
+                return
+            progress(run_id, f"Список компаний: {len(pairs)}. Резолв…")
+            picked = pairs[:limit]
+        else:
+            progress(run_id, "Ищу вакансии на hh.ru…")
+            signals = hiring_signals(query, area=AREAS.get(area, AREA_MOSCOW), pages=pages)
+            if not signals:
+                finish_run(run_id, "error", "hh ничего не вернул по этому запросу")
+                return
+
+            progress(run_id, f"Найдено компаний: {len(signals)}. Считаю общий найм…")
+            signals = enrich_with_totals(signals, top_n=depth)
+
+            floor = STRENGTH_RANK.get(min_strength, 5)
+            picked = [(s, None) for s in signals if STRENGTH_RANK.get(s.strength, 0) >= floor][:limit]
+            if not picked:
+                finish_run(
+                    run_id,
+                    "error",
+                    f"ни одна компания не дотянула до сигнала «{min_strength}»",
+                )
+                return
+
+        pipeline = Pipeline(cfg)
+
+        # Сколько компаний взяли из базы, а сколько собрали заново. Без этих
+        # двух чисел нельзя ответить на вопрос «а зачем мы вообще гоняем».
+        reused_total = 0
+        fresh_total = 0
+
+        for index, (signal, profile) in enumerate(picked, start=1):
+            progress(
+                run_id,
+                f"[{index}/{len(picked)}] {signal.company}: профиль и резолв…",
+            )
+            if profile is None:
+                profile = employer_profile(signal.employer_id)
+
+            if not profile or not profile.domain:
+                add_company(run_id, signal, profile)
+                continue
+
+            company = Company(
+                name=profile.name or signal.company,
+                site=profile.domain,
+                segment=(profile.industries[0] if profile.industries else ""),
+                city=signal.area,
+            )
+
+            # Сначала смотрим в базу. Если эту компанию уже разбирали недавно,
+            # второй раз обходить её сайт и дёргать Telegram бессмысленно:
+            # контакты те же, а запросы к аккаунту не бесплатные.
+            if reuse_ttl > 0:
+                known = find_reusable(company.site, company.name, reuse_ttl)
+                if known:
+                    note = f"из базы: проверено {known['age_text']} (прогон #{known['run_id']})"
+                    company_id = clone_company(known["company_id"], run_id, signal, note=note)
+                    # Решения могли появиться после того прогона — копия должна
+                    # их учитывать, иначе снятый канал вернётся через базу.
+                    apply_verdicts_to_company(company_id, get_verdicts())
+                    reused_total += 1
+                    progress(
+                        run_id,
+                        f"[{index}/{len(picked)}] {signal.company}: из базы, "
+                        f"проверено {known['age_text']}",
+                    )
+                    continue
+
+            try:
+                resolution = pipeline.process(company)
+            except Exception as exc:  # noqa: BLE001 — одна компания не должна ронять прогон
+                log.exception("сбой пайплайна на %s", company.name)
+                # Сбой должен быть виден в карточке, а не выглядеть как
+                # «контактов нет»: иначе пустая строка врёт о причине.
+                add_company(
+                    run_id,
+                    signal,
+                    profile,
+                    egrul_note=f"сбой пайплайна: {type(exc).__name__}: {str(exc)[:180]}",
+                )
+                continue
+
+            fresh_total += 1
+
+            # Ручные решения человека сильнее автоматики: «не тот» убираем,
+            # «тот» поднимаем до подтверждённого. Без этого тёзки всплывали
+            # бы в каждом прогоне, и разметку пришлось бы делать заново.
+            apply_to_resolution(resolution, get_verdicts(), cfg)
+
+            # company.inn заполняется обходом сайта, поэтому читаем его
+            # после process, а не до.
+            party = pipeline.egrul.last_party
+            company_id = add_company(
+                run_id,
+                signal,
+                profile,
+                party=party,
+                egrul_note=pipeline.egrul.last_note,
+                company_channels=resolution.company_channels,
+            )
+
+            people = [p for p in (resolution.person,) if p is not None]
+            for person in people:
+                add_person(company_id, person, resolution)
+
+        finish_run(
+            run_id,
+            "done",
+            # Итог прогона должен говорить, откуда взялись контакты: иначе
+            # «быстро» и «пусто» выглядят одинаково.
+            f"из базы: {reused_total}, собрано заново: {fresh_total}",
+        )
+    except HhError as exc:
+        finish_run(run_id, "error", f"hh: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        log.exception("прогон упал")
+        finish_run(run_id, "error", f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[:400]}")
+    finally:
+        # Браузер один на прогон; если не закрыть, останутся процессы Chromium.
+        close_browser()
+
+
+def start_in_background(**kwargs) -> int:
+    """Создаёт прогон и запускает его в отдельном потоке."""
+    import threading
+
+    run_id = create_run(
+        kwargs["query"],
+        kwargs.get("area", "msk"),
+        kwargs.get("pages", 3),
+        kwargs.get("min_strength", "warm"),
+    )
+    thread = threading.Thread(target=collect, kwargs={"run_id": run_id, **kwargs}, daemon=True)
+    thread.start()
+    return run_id

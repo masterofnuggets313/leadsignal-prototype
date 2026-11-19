@@ -1,0 +1,222 @@
+"""Проверки базы вместо повторного сбора.
+
+Смысл: второй прогон по той же компании не должен снова обходить сайт и
+дёргать Telegram. Проверяется не «экономия времени», а три вещи, на которых
+легко обмануться:
+
+  1. свежесть — старая карточка не считается готовой;
+  2. изоляция — копия в новый прогон не меняет карточку прошлого, иначе
+     история правок перепишется задним числом;
+  3. решения — «не тот», поставленный после прошлого прогона, не возвращается
+     вместе с копией.
+
+Работает на временной базе: настоящая `data.sqlite3` не трогается.
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "webapp"))
+
+import store  # noqa: E402
+from leadgen.companies import ListSignal  # noqa: E402
+from leadgen.models import Channel, Evidence, Person, Resolution  # noqa: E402
+
+
+def fresh_db() -> None:
+    store.DB_PATH = Path(tempfile.mkdtemp()) / "base.sqlite3"
+    store.init_db()
+
+
+def make_run(created_at: str, status: str = "done") -> int:
+    with store.connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO runs (query, area, pages, min_strength, status, note, created_at)"
+            " VALUES ('тест', 'msk', 1, 'warm', ?, '', ?)",
+            (status, created_at),
+        )
+        return int(cur.lastrowid)
+
+
+def days_ago(n: int) -> str:
+    return (datetime.now() - timedelta(days=n)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def seed_company(run_id: int, domain: str = "acme.ru", name: str = "Acme") -> int:
+    """Компания с одним человеком, двумя каналами и контактами компании."""
+    signal = ListSignal(company=name, area="Москва", roles=["директор"])
+    company_id = store.add_company(
+        run_id,
+        signal,
+        None,
+        company_channels=[
+            Channel("telegram", "@acme_news", "website", "https://acme.ru", is_valid=True, strength=1),
+        ],
+    )
+    person = Person(
+        full_name="Иванов Иван Иванович",
+        role="Генеральный директор",
+        role_class="decision_maker",
+        company=name,
+        channels=[
+            Channel("telegram", "@ivan", "userbot", "https://t.me/ivan", is_valid=True, strength=1,
+                    check_note="совпало ФИО"),
+            Channel("email", "i@acme.ru", "email_pattern", "https://acme.ru", is_valid=True, strength=1),
+        ],
+        evidence=[Evidence(source_kind="egrul", url="https://dadata.ru/x", quote="директор")],
+    )
+    resolution = Resolution(
+        company=None, person=person, channels=person.channels,
+        score=0.8, verdict="yes", reasons=["тест"],
+    )
+    resolution.sources_agree = 2
+    store.add_person(company_id, person, resolution)
+    # Домен в прототипе приходит из профиля работодателя, а здесь профиля нет —
+    # проставляем руками, иначе проверять поиск по домену не на чем.
+    with store.connect() as conn:
+        conn.execute("UPDATE companies SET domain = ? WHERE id = ?", (domain, company_id))
+    return company_id
+
+
+def count(table: str, where: str = "1=1", args: tuple = ()) -> int:
+    with store.connect() as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", args).fetchone()[0]
+
+
+def main() -> int:
+    checks: list[tuple[str, bool]] = []
+
+    print("[свежесть]")
+    fresh_db()
+    run = make_run(days_ago(1))
+    seed_company(run)
+    hit = store.find_reusable("acme.ru", "Acme", ttl_days=14)
+    checks.append(("вчерашняя карточка найдена", hit is not None))
+    checks.append(("указан прогон-источник", hit and hit["run_id"] == run))
+    checks.append(("возраст посчитан", hit and 0.5 < hit["age_days"] < 2.0))
+    checks.append(("возраст словами", hit and "дн. назад" in hit["age_text"]))
+
+    fresh_db()
+    old_run = make_run(days_ago(40))
+    seed_company(old_run)
+    checks.append(("сорокадневная не годится для TTL 14", store.find_reusable("acme.ru", "Acme", 14) is None))
+    checks.append(("но годится для TTL 60", store.find_reusable("acme.ru", "Acme", 60) is not None))
+    checks.append(("TTL 0 выключает переиспользование", store.find_reusable("acme.ru", "Acme", 0) is None))
+
+    print("\n[что не считается готовым]")
+    fresh_db()
+    running = make_run(days_ago(0), status="running")
+    seed_company(running)
+    checks.append(("незавершённый прогон не источник", store.find_reusable("acme.ru", "Acme", 14) is None))
+
+    fresh_db()
+    failed = make_run(days_ago(0), status="error")
+    seed_company(failed)
+    checks.append(("упавший прогон не источник", store.find_reusable("acme.ru", "Acme", 14) is None))
+
+    fresh_db()
+    empty_run = make_run(days_ago(1))
+    empty_signal = ListSignal(company="Пустая", area="Москва")
+    empty_id = store.add_company(empty_run, empty_signal, None)
+    with store.connect() as conn:
+        conn.execute("UPDATE companies SET domain = 'empty.ru' WHERE id = ?", (empty_id,))
+    checks.append(("пустая карточка не переиспользуется", store.find_reusable("empty.ru", "Пустая", 14) is None))
+
+    print("\n[поиск по домену и по названию]")
+    fresh_db()
+    run = make_run(days_ago(2))
+    seed_company(run, domain="ACME.RU", name="Acme")
+    checks.append(("домен без учёта регистра", store.find_reusable("acme.ru", "", 14) is not None))
+    checks.append(("чужой домен не подходит", store.find_reusable("other.ru", "", 14) is None))
+
+    fresh_db()
+    run = make_run(days_ago(2))
+    seed_company(run, domain="", name="Ромашка")
+    checks.append(("без домена ищем по названию", store.find_reusable("", "ромашка", 14) is not None))
+    checks.append(("пустые ключи не дают совпадений", store.find_reusable("", "", 14) is None))
+
+    print("\n[копия в новый прогон]")
+    fresh_db()
+    old_run = make_run(days_ago(2))
+    src = seed_company(old_run)
+    new_run = make_run(days_ago(0), status="running")
+    signal = ListSignal(company="Acme", area="Москва", roles=["продажи"], vacancies=7, total_open=20,
+                        trigger_share=0.35, strength="hot", employer_id="42")
+    copy_id = store.clone_company(src, new_run, signal, note="из базы: проверено 2 дн. назад")
+
+    checks.append(("копия — другая строка", copy_id != src))
+    checks.append(("копия в новом прогоне", count("companies", "id=? AND run_id=?", (copy_id, new_run)) == 1))
+    checks.append(("люди скопированы", count("people", "company_id=?", (copy_id,)) == 1))
+    checks.append(("каналы скопированы", count("channels", "person_id IN (SELECT id FROM people WHERE company_id=?)", (copy_id,)) == 2))
+    checks.append(("контакты компании скопированы", count("company_channels", "company_id=?", (copy_id,)) == 1))
+    checks.append(("доказательства скопированы", count("evidence", "person_id IN (SELECT id FROM people WHERE company_id=?)", (copy_id,)) == 1))
+    checks.append(("примечание записано", count("companies", "id=? AND reuse_note<>''", (copy_id,)) == 1))
+
+    with store.connect() as conn:
+        row = conn.execute("SELECT strength, trigger_vacancies, total_open, employer_id FROM companies WHERE id=?", (copy_id,)).fetchone()
+    checks.append(("сигнал взят сегодняшний", row["strength"] == "hot"))
+    checks.append(("вакансии сегодняшние", row["trigger_vacancies"] == 7 and row["total_open"] == 20))
+    checks.append(("работодатель сегодняшний", row["employer_id"] == "42"))
+
+    print("\n[копия не портит источник]")
+    with store.connect() as conn:
+        src_row = conn.execute("SELECT run_id, reuse_note, strength FROM companies WHERE id=?", (src,)).fetchone()
+    checks.append(("источник остался в своём прогоне", src_row["run_id"] == old_run))
+    checks.append(("у источника нет примечания о базе", (src_row["reuse_note"] or "") == ""))
+    checks.append(("сигнал источника не переписан", src_row["strength"] == "list"))
+    checks.append(("в источнике по-прежнему два канала",
+                   count("channels", "person_id IN (SELECT id FROM people WHERE company_id=?)", (src,)) == 2))
+
+    print("\n[решения применяются к копии]")
+    fresh_db()
+    old_run = make_run(days_ago(2))
+    src = seed_company(old_run)
+    new_run = make_run(days_ago(0), status="running")
+    copy_id = store.clone_company(src, new_run, None, note="из базы")
+    store.save_verdict("telegram", "@ivan", "no")
+    store.save_verdict("email", "i@acme.ru", "yes")
+    removed, promoted = store.apply_verdicts_to_company(copy_id, store.get_verdicts())
+    checks.append(("снят один канал", removed == 1))
+    checks.append(("подтверждён один", promoted == 1))
+    checks.append(("телеграма в копии нет",
+                   count("channels", "person_id IN (SELECT id FROM people WHERE company_id=?) AND kind='telegram'", (copy_id,)) == 0))
+    checks.append(("почта поднята до силы 2",
+                   count("channels", "person_id IN (SELECT id FROM people WHERE company_id=?) AND kind='email' AND strength=2", (copy_id,)) == 1))
+    checks.append(("в источнике телеграм остался",
+                   count("channels", "person_id IN (SELECT id FROM people WHERE company_id=?) AND kind='telegram'", (src,)) == 1))
+    checks.append(("пустой набор решений ничего не трогает",
+                   store.apply_verdicts_to_company(copy_id, {}) == (0, 0)))
+
+    print("\n[что накоплено в базе]")
+    fresh_db()
+    r1 = make_run(days_ago(1))
+    seed_company(r1, domain="acme.ru", name="Acme")
+    r2 = make_run(days_ago(2))
+    seed_company(r2, domain="acme.ru", name="Acme")
+    r3 = make_run(days_ago(30))
+    seed_company(r3, domain="old.ru", name="Old")
+    overview = store.base_overview()
+    checks.append(("строк компаний три", overview["companies"] == 3))
+    checks.append(("уникальных доменов два", overview["domains"] == 2))
+    checks.append(("свежих доменов один", overview["domains_fresh"] == 1))
+    checks.append(("контактов — уникальные значения", overview["contacts"] == 2))
+
+    failed_checks = [name for name, ok in checks if not ok]
+    for name, ok in checks:
+        print(f"  {'ok' if ok else 'ФЕЙЛ'}  {name}")
+
+    print()
+    if failed_checks:
+        print(f"провалено {len(failed_checks)} из {len(checks)}")
+        return 1
+    print(f"все проверки пройдены ({len(checks)})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

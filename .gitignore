@@ -1,0 +1,38 @@
+# Ключи и локальные данные — не коммитить
+dadata.local.json
+telegram.local.json
+*.local.json
+!*.local.example.json
+.env
+
+# Сессия Telethon = полный доступ к аккаунту. Никогда в git.
+*.session
+*.session-journal
+
+# База и результаты прогонов: там реальные ФИО, почты и телефоны.
+# Это персональные данные, а не «данные для демо».
+webapp/data.sqlite3
+*.sqlite3
+*.sqlite3-journal
+out/
+out_demo/
+out_hh/
+screenshots/
+run.log
+server.log
+
+# Временные файлы деплоя: команды ssh, адреса машин, архивы
+.tmp/
+*.tgz
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Редакторы и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
