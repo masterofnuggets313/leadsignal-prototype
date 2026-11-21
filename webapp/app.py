@@ -35,7 +35,9 @@ STATIC = BASE / "static"
 
 
 class RunRequest(BaseModel):
-    query: str = Field(default="руководитель отдела продаж", min_length=2, max_length=200)
+    # Для закупок пустая строка означает «все ниши»: человек может хотеть
+    # посмотреть всю собранную базу, а не одну нишу.
+    query: str = Field(default="руководитель отдела продаж", max_length=200)
     area: str = Field(default="msk", pattern="^(msk|ru)$")
     pages: int = Field(default=3, ge=1, le=10)
     min_strength: str = Field(default="warm", pattern="^(hot|warm|weak|micro)$")

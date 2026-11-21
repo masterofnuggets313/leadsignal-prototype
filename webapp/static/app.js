@@ -26,6 +26,8 @@ const state = {
   // Что показывать. Клиент приходит не за «всеми строками», а за ответом
   // «с кого начинать», поэтому фильтр по потенциалу — главный.
   filters: { tier: "all", kind: "all", confirmed: false, multi: false },
+  // Строка поиска подставляется один раз, по загруженному прогону.
+  querySynced: false,
 };
 
 /* Температура лида. Подписи совпадают с leadgen/tier.py: если разойдутся,
@@ -320,6 +322,15 @@ async function loadLeads(runId) {
 function renderRun(run, stats) {
   const when = (run.created_at || "").replace("T", " ");
   $("runLabel").textContent = `прогон #${run.id} · ${run.query} · ${when}`;
+
+  // Показываем в строке поиска то, по чему собран этот прогон. Без этого поле
+  // оставалось с текстом по умолчанию, а в таблице лежала выдача другого
+  // прогона: человек читал «руководитель отдела продаж» и видел закупки.
+  // Синхронизация только при первом показе, чтобы не затирать ввод.
+  if (!state.querySynced) {
+    state.querySynced = true;
+    if ($("query") && run.query) $("query").value = run.query;
+  }
 
   const cells = [
     ["Компаний с сигналом", fmt(stats.companies)],
@@ -1002,7 +1013,9 @@ async function startRun(event, mode = "auto") {
     mode,
     source: $("source") ? $("source").value : "",
   };
-  if (payload.query.length < 2) {
+  // Для закупок пустой запрос допустим: это «все ниши».
+  const needQuery = payload.source !== "tenders";
+  if (needQuery && payload.query.length < 2) {
     btn.disabled = false;
     if (baseBtn) baseBtn.disabled = false;
     return;
