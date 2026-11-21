@@ -138,6 +138,10 @@ class VerdictRequest(BaseModel):
     verdict: str
     person_name: str = ""
     company: str = ""
+    # Номер карточки, к которой относится решение. Без него отметка жила бы
+    # только в таблице решений и доезжала до карточки лишь в следующем прогоне:
+    # человек нажал «тот», а рядом по-прежнему «вероятно».
+    company_id: int | None = None
 
 
 @app.get("/api/export")
@@ -205,7 +209,18 @@ def save_verdict(payload: VerdictRequest) -> JSONResponse:
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return JSONResponse({"ok": True, "verdict": payload.verdict})
+
+    # Решение применяется к карточке сразу, а не в следующем прогоне. Иначе
+    # экран спорит сам с собой: строка канала помечена подтвержденной, а статус
+    # человека и потенциал компании остались прежними.
+    removed = promoted = 0
+    if payload.company_id:
+        removed, promoted = store.apply_verdicts_to_company(
+            payload.company_id, store.get_verdicts()
+        )
+    return JSONResponse(
+        {"ok": True, "verdict": payload.verdict, "removed": removed, "promoted": promoted}
+    )
 
 
 @app.get("/api/verdicts")

@@ -142,7 +142,7 @@ async function loadVerdicts() {
     for (const item of data.items || []) {
       state.verdicts[verdictKey(item.kind, item.value)] = item.verdict;
     }
-    renderPrecision(data.precision || []);
+    renderPrecision(data.precision || [], data);
   } catch (e) {
     state.verdicts = {};
     renderPrecision([]);
@@ -156,15 +156,26 @@ const SOURCE_LABEL = {
   phone: "телефон → Telegram",
   website: "сайт компании",
   pattern: "адрес по шаблону",
+  email_pattern: "адрес по шаблону",
   websearch: "поиск в вебе",
   egrul: "ЕГРЮЛ",
   social: "соцсети",
   hh: "hh.ru",
 };
 
+/* Меньше пяти решений — это не точность, а один случай. 100% на одной отметке
+   читаются как «источник идеальный» и уводят не туда, поэтому такая строка
+   честно пишет «мало данных», а не процент. */
+const PRECISION_MIN = 5;
+
 /* Точность по источникам — то, ради чего петля и делалась. Пока отметок нет,
-   блок скрыт: пустая таблица выглядит как поломка. */
-function renderPrecision(rows) {
+   блок скрыт: пустая таблица выглядит как поломка.
+
+   Считается по каналам, а не по компаниям: одна компания дает пять каналов,
+   и «тот» на одном из них ничего не говорит про остальные четыре. Поэтому в
+   шапке стоит знаменатель, а рядом с процентом — предупреждение о маленькой
+   выборке: без них цифра выглядит надежнее, чем есть. */
+function renderPrecision(rows, summary) {
   const box = $("precision");
   if (!box) return;
   if (!rows.length) {
@@ -173,24 +184,36 @@ function renderPrecision(rows) {
     return;
   }
   const body = rows
-    .map(
-      (r) => `
+    .map((r) => {
+      const total = r.total || (r.yes + r.no) || 0;
+      const enough = total >= PRECISION_MIN;
+      const prec = enough
+        ? `${Math.round(r.precision * 100)}%`
+        : '<span class="prec-thin">мало данных</span>';
+      return `
       <tr>
         <td>${escapeHtml(SOURCE_LABEL[r.source] || r.source)}</td>
         <td class="num ok">${r.yes}</td>
         <td class="num bad">${r.no}</td>
-        <td class="num prec">${Math.round(r.precision * 100)}%</td>
-      </tr>`
-    )
+        <td class="num muted">${total}</td>
+        <td class="num prec">${prec}</td>
+      </tr>`;
+    })
     .join("");
+
+  const marked = summary && summary.total ? summary.total : rows.reduce((s, r) => s + r.yes + r.no, 0);
   box.innerHTML = `
-    <h3>Точность по источникам <span class="muted">— по вашим отметкам</span></h3>
+    <h3>Точность по источникам
+      <span class="muted">— по вашим отметкам, вся база</span></h3>
     <table class="prec-table">
       <thead>
-        <tr><th>Источник</th><th>тот</th><th>не тот</th><th>precision</th></tr>
+        <tr><th>Источник</th><th>тот</th><th>не тот</th><th>всего</th><th>precision</th></tr>
       </thead>
       <tbody>${body}</tbody>
-    </table>`;
+    </table>
+    <p class="prec-note">Решений по каналам: ${marked}. Считается по всей базе,
+      включая прошлые прогоны, а не по компаниям на экране. Процент появляется
+      с ${PRECISION_MIN} решений по источнику.</p>`;
   box.classList.remove("hidden");
 }
 
@@ -221,14 +244,18 @@ async function markVerdict(button) {
         verdict,
         person_name: person || "",
         company: $("dName").textContent || "",
+        company_id: state.currentCompanyId,
       }),
     });
     state.verdicts[verdictKey(kind, value)] = verdict;
     if (verdict === "no") {
       button.closest(".ch-row, .ch-item")?.remove();
-    } else {
-      await openLead(state.currentCompanyId);
     }
+    // Пересобираем и карточку, и список: решение меняет силу канала, а от нее
+    // зависит потенциал компании. Оставить строку в списке с прежним цветом
+    // значит показать две разные оценки одного и того же лида.
+    await openLead(state.currentCompanyId);
+    if (state.runId) await loadLeads(state.runId);
     await refreshStats();
     await loadVerdicts();
   } catch (e) {
@@ -266,7 +293,11 @@ function renderRun(run, stats) {
     ["С доменом", `${fmt(stats.with_domain)}<small> / ${fmt(stats.companies)}</small>`],
     ["Юрлицо по ИНН", `${fmt(stats.entity_confirmed)}<small> / ${fmt(stats.companies)}</small>`],
     ["Найдено людей", fmt(stats.people)],
-    ["ЛПР подтверждён", fmt(stats.confirmed_leads)],
+    // Это score выше порога, а не чья-то проверка. Раньше клетка называлась
+    // «ЛПР подтверждён», и цифра читалась как результат проверки, хотя за ней
+    // стоит только формула. Подтверждает человек, и это видно в «Размечено
+    // вручную».
+    ["ЛПР выше порога", fmt(stats.confirmed_leads)],
     ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
     ["Канал ЛПР ≈", fmt(stats.channels_probable)],
     ["Контакты компании", `${fmt(stats.company_tg)}<small> tg · ${fmt(stats.company_mail)} mail · ${fmt(stats.company_social)} соц</small>`],

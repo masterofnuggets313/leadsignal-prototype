@@ -987,15 +987,30 @@ def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], s
                 for pid in person_ids:
                     cur = conn.execute(
                         "UPDATE channels SET strength = 2, is_valid = 1,"
-                        " check_note = CASE WHEN check_note = '' THEN ? ELSE ? || '; ' || check_note END"
+                        " check_note = CASE"
+                        "   WHEN instr(check_note, ?) > 0 THEN check_note"
+                        "   WHEN check_note = '' THEN ?"
+                        "   ELSE ? || '; ' || check_note END"
                         " WHERE person_id = ? AND kind = ? AND lower(ltrim(value, '@')) = ?",
-                        (note, note, pid, kind, value),
+                        (note, note, note, pid, kind, value),
                     )
                     promoted += cur.rowcount
+                    # Человек нажал «это тот человек». Значит, ЛПР найден, и
+                    # карточка не должна продолжать писать «вероятно» рядом с
+                    # подтвержденным каналом: два разных ответа на один вопрос
+                    # читаются как поломка, а не как осторожность.
+                    if cur.rowcount:
+                        conn.execute(
+                            "UPDATE people SET verdict = 'yes' WHERE id = ?", (pid,)
+                        )
                 conn.execute(
-                    "UPDATE company_channels SET strength = 2, is_valid = 1"
+                    "UPDATE company_channels SET strength = 2, is_valid = 1,"
+                    " check_note = CASE"
+                    "   WHEN instr(check_note, ?) > 0 THEN check_note"
+                    "   WHEN check_note = '' THEN ?"
+                    "   ELSE ? || '; ' || check_note END"
                     " WHERE company_id = ? AND kind = ? AND lower(ltrim(value, '@')) = ?",
-                    (company_id, kind, value),
+                    (note, note, note, company_id, kind, value),
                 )
     return (removed, promoted)
 

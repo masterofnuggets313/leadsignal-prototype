@@ -614,11 +614,32 @@ a.val:hover { text-decoration: underline; }
 .prec-table .num {
   text-align: right;
   font-family: var(--mono);
-  width: 84px;
+  /* Ширина по содержимому: пять колонок фиксированной ширины вылезали за
+     правый край блока, и заголовок precision обрезался. */
+  min-width: 64px;
+  white-space: nowrap;
 }
 .prec-table .num.ok { color: var(--ok); }
 .prec-table .num.bad { color: var(--dim); }
 .prec-table .num.prec { color: var(--text); font-weight: 600; }
+
+/* Маленькая выборка: процент здесь ничего не значит, и место под цифру
+   занимает честный текст, а не «100%» на одной отметке. */
+.prec-table .prec-thin {
+  font-family: var(--font);
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.prec-note {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dim);
+  max-width: 78ch;
+}
 
 /* ---------- арбитр ---------- */
 
