@@ -140,6 +140,13 @@ def fetch(url: str, timeout: int = 12, allow_render: bool = True) -> Page | None
     """
     resp = http_get(url, timeout)
     if resp is not None and resp.status_code < 400:
+        ctype = (resp.headers.get("content-type") or "").lower()
+        # PDF, картинка и архив это не страница. Раньше PDF с политикой
+        # конфиденциальности разбирался как HTML, и из случайных цифр в его
+        # байтах извлекался телефон, которого не существует. Ложный номер
+        # хуже отсутствия: по нему звонят.
+        if ctype and not any(token in ctype for token in ("html", "xml", "text")):
+            return None
         text = _decode(resp)
         # Порог 800, а не 400: сайты-заглушки отдают 700–800 символов меню
         # и «включите JavaScript», а настоящая страница в браузере — тысячи.

@@ -27,6 +27,7 @@ from bs4 import BeautifulSoup  # noqa: E402
 
 import store  # noqa: E402
 from leadgen import phones, tier  # noqa: E402
+from leadgen import sources as sources_mod  # noqa: E402
 from leadgen.agent import Ledger, Step, validate_findings  # noqa: E402
 from leadgen.models import Channel, Company, Evidence, Person, Resolution  # noqa: E402
 from leadgen.resolve import score_person  # noqa: E402
@@ -120,6 +121,32 @@ def main() -> int:
                    phones.same_number("74951234567", "+7 495 123-45-67")))
     checks.append(("разные номера не равны",
                    not phones.same_number("74951234567", "74951234568")))
+
+    print("\n[правдоподобность номера]")
+    # Живой случай: из PDF с политикой конфиденциальности извлекся такой номер.
+    checks.append(("мусор из PDF отвергнут", phones.normalize_any("72000000000") == ""))
+    checks.append(("нулевой хвост отвергнут", phones.normalize_any("8 800 000 00 00") == ""))
+    checks.append(("городской 495 принят", phones.normalize_any("(495) 123-45-67") == "74951234567"))
+    checks.append(("мобильный принят", phones.normalize_any("+7 903 770-87-49") == "79037708749"))
+    checks.append(("8-800 принят", phones.normalize_any("8 800 555 35 35") == "78005553535"))
+    checks.append(("Минск принят", phones.normalize_any("+375 29 123-45-67") == "375291234567"))
+    checks.append(("ИНН за номер не принят", phones.normalize_any("7701234567") == ""))
+
+    class PdfResponse:
+        status_code = 200
+        headers = {"content-type": "application/pdf"}
+        content = b"%PDF-1.4 1 0 obj 72000000000"
+        text = "%PDF-1.4 72000000000"
+        encoding = "utf-8"
+        apparent_encoding = "utf-8"
+
+    original = sources_mod.http_get
+    sources_mod.http_get = lambda url, timeout=12: PdfResponse()
+    try:
+        pdf_page = sources_mod.fetch("https://acme.ru/policy.pdf", allow_render=False)
+    finally:
+        sources_mod.http_get = original
+    checks.append(("PDF не разбирается как страница", pdf_page is None))
 
     print("\n[чей номер в карточке]")
     personal = Resolution(company=Company("Acme"), person=person_with([phone("79037708749")]),

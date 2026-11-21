@@ -79,6 +79,13 @@ def pretty(num: str) -> str:
     return f"+{num}"
 
 
+# Коды городов РФ начинаются с 3, 4 или 8, мобильные с 9. Десять цифр,
+# начинающихся с другой цифры, это ИНН, ОГРН, дата или мусор из PDF.
+# Проверка появилась после живого случая: из PDF с политикой
+# конфиденциальности извлекся «номер» 72000000000, и он попал в карточку.
+_NATIONAL_FIRST = "3489"
+
+
 def normalize_any(raw: str) -> str:
     """Любой номер к виду `7XXXXXXXXXX`. Не мобильный — тоже номер.
 
@@ -86,15 +93,32 @@ def normalize_any(raw: str) -> str:
     в Telegram не встречается и запрос к userbot'у был бы потрачен зря.
     Здесь наоборот: городской номер — это рабочий телефон компании, и в
     карточке он нужен. Смешивать нельзя, поэтому две функции.
+
+    На вход идет не только текст страницы, но и содержимое PDF, скриптов и
+    виджетов, поэтому номер проверяется на правдоподобие: код города или
+    мобильный префикс, и не нулевой хвост. Без этого в карточку попадали
+    номера, которых не существует, и клиент звонил в пустоту.
     """
     digits = re.sub(r"\D", "", raw or "")
-    if len(digits) == 11 and digits[0] in "78":
-        return "7" + digits[1:]
-    if len(digits) == 10:
-        return "7" + digits
+
+    # Беларусь: 375 и код оператора. Отдельной веткой, потому что проверка
+    # ниже про российские коды городов, и к Минску она не применяется.
     if len(digits) == 12 and digits.startswith("375"):
-        return digits
-    return ""
+        return digits if digits[3:5] in ("25", "29", "33", "44") else ""
+
+    if len(digits) == 11 and digits[0] in "78":
+        num = "7" + digits[1:]
+    elif len(digits) == 10:
+        num = "7" + digits
+    else:
+        return ""
+
+    national = num[1:]
+    if national[0] not in _NATIONAL_FIRST:
+        return ""
+    if national[-7:] == "0000000":
+        return ""
+    return num
 
 
 def extract_any(text: str, tel_links: list[str] | None = None) -> list[str]:
