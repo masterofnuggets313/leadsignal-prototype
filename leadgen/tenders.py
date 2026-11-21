@@ -86,6 +86,9 @@ class Notice:
     deadline: str = ""
     procedure: str = ""
     url: str = ""
+    # Ниша, по которой извещение нашлось. Нужна для отбора в интерфейсе:
+    # человек ищет «медицинское оборудование», а не «все закупки подряд».
+    niche: str = ""
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -386,6 +389,7 @@ def fetch(
         notice = parse_notice(html, reg_number=number, law=law)
         if not notice.reg_number:
             notice.reg_number = number
+        notice.niche = query
         out.append(notice)
         log.info("закупки: [%s/%s] %s", index, len(numbers), notice.title)
         if index < len(numbers):

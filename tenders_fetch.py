@@ -79,6 +79,11 @@ def write_companies(notices: list[tenders.Notice], path: Path) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Контакты ЛПР из извещений ЕИС")
     parser.add_argument("--query", default="", help="поисковый запрос по закупкам")
+    parser.add_argument(
+        "--segments", default="",
+        help="несколько ниш через точку с запятой: соберет по каждой и склеит",
+    )
+    parser.add_argument("--per-segment", type=int, default=10)
     parser.add_argument("--law", default="44", choices=["44", "223"])
     parser.add_argument("--pages", type=int, default=1)
     parser.add_argument("--limit", type=int, default=0, help="0 — все со страниц")
@@ -110,8 +115,8 @@ def main() -> int:
         print_table(notices)
         return 0 if notices else 1
 
-    if not args.query:
-        parser.error("нужен --query или --show")
+    if not args.query and not args.segments:
+        parser.error("нужен --query, --segments или --show")
 
     if args.ca_bundle:
         os.environ["TENDERS_CA_BUNDLE"] = str(resolve_path(args.ca_bundle))
@@ -122,16 +127,39 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    notices = tenders.fetch(
-        args.query,
-        law=args.law,
-        pages=args.pages,
-        delay=args.delay,
-        limit=args.limit,
-        region=args.region,
-        timeout=args.timeout,
-        verify=not args.insecure,
-    )
+    if args.segments:
+        # Демо-база по нишам: собираем по каждой отдельно и склеиваем. Ниша
+        # сохраняется в самом извещении, поэтому в интерфейсе можно отобрать
+        # нужную, не пересобирая файл.
+        notices = []
+        seen: set[str] = set()
+        for niche in [part.strip() for part in args.segments.split(";") if part.strip()]:
+            print(f"ниша: {niche}", file=sys.stderr)
+            batch = tenders.fetch(
+                niche,
+                law=args.law,
+                pages=args.pages,
+                delay=args.delay,
+                limit=args.per_segment,
+                region=args.region,
+                timeout=args.timeout,
+                verify=not args.insecure,
+            )
+            fresh = [n for n in batch if n.reg_number not in seen]
+            seen.update(n.reg_number for n in fresh)
+            notices.extend(fresh)
+            print(f"  собрано {len(fresh)} из {len(batch)}", file=sys.stderr)
+    else:
+        notices = tenders.fetch(
+            args.query,
+            law=args.law,
+            pages=args.pages,
+            delay=args.delay,
+            limit=args.limit,
+            region=args.region,
+            timeout=args.timeout,
+            verify=not args.insecure,
+        )
     if args.unique:
         before = len(notices)
         notices = tenders.unique_customers(notices)

@@ -21,6 +21,13 @@
   <form id="searchForm">
     <input type="text" id="query" value="руководитель отдела продаж"
            placeholder="Кого ищем — роль, функция, боль" autocomplete="off">
+    <select id="source" title="Откуда брать компании: вакансии, закупки, список или база">
+      <option value="">источник: как в конфиге</option>
+      <option value="hh">вакансии hh</option>
+      <option value="tenders">закупки ЕИС</option>
+      <option value="list">список компаний</option>
+      <option value="base">только из базы</option>
+    </select>
     <select id="area">
       <option value="msk" selected>Москва</option>
       <option value="ru">Россия</option>

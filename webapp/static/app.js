@@ -1000,6 +1000,7 @@ async function startRun(event, mode = "auto") {
     min_strength: $("strength").value,
     limit: Number($("limit").value),
     mode,
+    source: $("source") ? $("source").value : "",
   };
   if (payload.query.length < 2) {
     btn.disabled = false;

@@ -82,6 +82,7 @@ def collect(
     limit: int = 12,
     depth: int = 40,
     mode: str = "auto",
+    source: str = "",
 ) -> None:
     """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона.
 
@@ -98,9 +99,10 @@ def collect(
         reuse_ttl = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
         if mode == "collect":
             reuse_ttl = 0
-        # Откуда берутся компании. hh отдаёт 451 с зарубежного IP, поэтому на
-        # VPS работает список; сигнальный режим остаётся для российской машины.
-        source = (cfg.get("sources") or {}).get("signals") or "hh"
+        # Откуда берутся компании. Явный выбор из интерфейса сильнее конфига:
+        # иначе закупки и вакансии не различить, и человек получает в выдаче
+        # не то, что просил.
+        source = source or (cfg.get("sources") or {}).get("signals") or "hh"
 
         # «Показать из базы»: ни hh, ни сайтов, ни Telegram. Ровно тот случай,
         # когда десять клиентов просят одно и то же — все получают один список.
@@ -149,6 +151,23 @@ def collect(
                     f"нет собранных закупок: {path}. Сначала python tenders_fetch.py --query ...",
                 )
                 return
+            # Ниша из строки поиска: «клининг» показывает заказчиков клининга,
+            # а не всю базу. Пустой запрос — все ниши.
+            wanted = (query or "").strip().lower()
+            if wanted:
+                picked_notices = [
+                    n for n in notices
+                    if wanted in (n.niche or "").lower() or wanted in (n.subject or "").lower()
+                ]
+                if not picked_notices:
+                    niches = sorted({n.niche for n in notices if n.niche})
+                    finish_run(
+                        run_id,
+                        "error",
+                        f"в собранных закупках нет ниши «{query}». Есть: {', '.join(niches)}",
+                    )
+                    return
+                notices = picked_notices
             unique = tenders.unique_customers(notices)
             signals = tenders.to_signals(unique)[:limit]
             progress(

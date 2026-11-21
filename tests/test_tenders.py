@@ -222,6 +222,9 @@ def main() -> int:
         check("файл: поля сохранились", back[0].contact_person == n44.contact_person)
         check("файл: цена сохранилась", back[1].price == 17360000.04)
         check("файл: отсутствие файла не роняет", tenders.load(Path(tmp) / "нет.json") == [])
+        with_niche = tenders.Notice(reg_number="5", niche="клининг")
+        tenders.save(path, [with_niche])
+        check("файл: ниша сохраняется", tenders.load(path)[0].niche == "клининг")
 
         broken = Path(tmp) / "broken.json"
         broken.write_text("{не json", encoding="utf-8")
@@ -237,6 +240,29 @@ def main() -> int:
           'elif source == "tenders":' in runner)
     check("прогон: закупки проверяются раньше поиска вакансий",
           runner.index('elif source == "tenders":') < runner.index("hiring_signals("))
+
+    # --- выбор источника и ниши в интерфейсе -------------------------------
+    #
+    # Жалоба с живой работы: в строке поиска написано одно, а в списке компании
+    # из закупок. Причина была в том, что режим задавался только строкой в
+    # config.yaml, а интерфейс про него не знал. Теперь источник выбирается
+    # явно, а строка поиска для закупок означает нишу.
+    from webapp.app import RunRequest
+
+    check("запрос: источник по умолчанию пустой",
+          RunRequest(query="клининг").source == "")
+    check("запрос: источник tenders принимается",
+          RunRequest(query="клининг", source="tenders").source == "tenders")
+    try:
+        RunRequest(query="клининг", source="мусор")
+        check("запрос: неизвестный источник отклонен", False)
+    except Exception:
+        check("запрос: неизвестный источник отклонен", True)
+
+    check("прогон: источник из интерфейса сильнее конфига",
+          'source or (cfg.get("sources") or {}).get("signals")' in runner)
+    check("прогон: закупки фильтруются по нише", "n.niche" in runner)
+    check("прогон: пустая ниша не роняет прогон", "if wanted:" in runner)
 
     # --- телефон из карточки ----------------------------------------------
     check("телефон: добавочный через скобки отрезается", tenders._clean_phone("+78722511117 () 410") == "78722511117")

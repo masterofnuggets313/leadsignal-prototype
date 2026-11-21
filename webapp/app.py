@@ -43,6 +43,10 @@ class RunRequest(BaseModel):
     # auto — сбор с переиспользованием базы, base — только выдача из базы,
     # collect — собрать заново, не глядя в базу.
     mode: str = Field(default="auto", pattern="^(auto|base|collect)$")
+    # Откуда брать компании. Пусто — как в конфиге. Явный выбор нужен, чтобы
+    # закупки не подмешивались в обычный поиск: раньше режим задавался только
+    # строкой в config.yaml, и человек видел в выдаче не то, что искал.
+    source: str = Field(default="", pattern="^(|hh|list|tenders|base)$")
 
 
 @app.on_event("startup")
@@ -99,6 +103,7 @@ def start_run(payload: RunRequest) -> dict:
             min_strength=payload.min_strength,
             limit=payload.limit,
             mode=payload.mode,
+            source=payload.source,
         )
     except runner.RunBusy as exc:
         # 409, а не 500: это не сбой, а занятость. Клиент должен увидеть
