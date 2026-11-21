@@ -28,6 +28,10 @@ from .dadata import Party
 
 log = logging.getLogger(__name__)
 
+# Официальный сервис ФНС: единственная ссылка по юрлицу, которая не умирает.
+# Карточки компании по прямому адресу там нет, поэтому ИНН показывается рядом.
+EGRUL_SEARCH_URL = "https://egrul.nalog.ru/index.html"
+
 
 class PartyProvider(Protocol):
     """Минимальный контракт источника юрлиц."""
@@ -59,7 +63,13 @@ class DadataProvider:
         return dadata.suggest(query, city=city, count=count)
 
     def source_url(self, party: Party) -> str:
-        return f"https://dadata.ru/{party.inn}"
+        # Публичной карточки компании по ИНН у DaData нет: `https://dadata.ru/<ИНН>`
+        # отдает 404. Такая ссылка попадала в «Доказательства» и вела в пустоту,
+        # а это худший вид доказательства: выглядит проверяемым и не проверяется.
+        # Данные приходят из ЕГРЮЛ, поэтому ведем в официальный сервис ФНС.
+        # Точной ссылки на юрлицо там нет (поиск работает только формой), зато
+        # ИНН стоит рядом текстом и вставляется в поле за секунду.
+        return EGRUL_SEARCH_URL
 
 
 class KonturProvider:

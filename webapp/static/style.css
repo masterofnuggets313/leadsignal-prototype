@@ -795,6 +795,25 @@ a:hover { text-decoration: underline; }
   margin-right: 8px;
 }
 
+/* Цитата — это и есть доказательство, поэтому она стоит обычным текстом,
+   а ссылка уходит вниз мелкой строкой. Раньше здесь был только голый URL,
+   по которому ничего нельзя было проверить. */
+.ev-quote {
+  display: block;
+  margin: 4px 0 5px;
+  color: var(--text);
+  line-height: 1.5;
+  word-break: normal;
+}
+
+.ev-link {
+  font-size: 11px;
+  color: var(--dim);
+  text-decoration: underline;
+  text-decoration-color: var(--border-2);
+}
+.ev-link:hover { color: var(--text); }
+
 .notice {
   font-size: 12px;
   color: var(--warn);

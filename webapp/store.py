@@ -7,6 +7,7 @@ Postgres меняется строка подключения, а не моде�
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from datetime import datetime
@@ -14,10 +15,13 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "data.sqlite3"
 
+log = logging.getLogger(__name__)
+
 from leadgen import contact_status  # noqa: E402
 from leadgen import phones  # noqa: E402
 from leadgen import tier as tier_mod  # noqa: E402
 from leadgen.models import CHANNEL_ORDER  # noqa: E402
+from leadgen.providers import EGRUL_SEARCH_URL  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -173,6 +177,25 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
         _ensure_columns(conn)
         _backfill_dates(conn)
+        _fix_evidence_urls(conn)
+
+
+def _fix_evidence_urls(conn: sqlite3.Connection) -> None:
+    """Починить ссылки-доказательства, которые уже лежат в базе.
+
+    Раньше ссылка на ЕГРЮЛ собиралась как `https://dadata.ru/<ИНН>`. Такого
+    адреса у DaData нет, он отдает 404: доказательство выглядело проверяемым
+    и не проверялось. Правка в коде не спасает старые строки, поэтому здесь
+    они переписываются на официальный сервис ФНС. ИНН при этом не теряется:
+    он записан в цитате доказательства.
+    """
+    fixed = conn.execute(
+        "UPDATE evidence SET url = ?"
+        " WHERE source_kind = 'egrul' AND url LIKE '%dadata.ru/%'",
+        (EGRUL_SEARCH_URL,),
+    ).rowcount
+    if fixed:
+        log.info("ссылки ЕГРЮЛ переписаны на сервис ФНС: %s", fixed)
 
 
 def _backfill_dates(conn: sqlite3.Connection) -> None:

@@ -369,11 +369,11 @@ def verify_people(limit: int = 0) -> int:
     confirmed = unreachable = not_on_page = registry_only = 0
     details = []
 
-    # Карточка юрлица на dadata.ru отдаёт 200, но имя директора рисуется
+    # Сервис ФНС и карточки реестра отдают 200, но имя директора рисуется
     # скриптом: по HTML его не проверить. Такие ссылки считаются отдельно,
     # иначе они выглядят как «страница не подтверждает человека».
     def is_registry(url: str) -> bool:
-        return "dadata.ru" in url
+        return "dadata.ru" in url or "egrul.nalog.ru" in url
 
     for full_name, role, company, domain, urls in people:
         pages = [u for u in urls.split("|") if u.startswith(("http://", "https://"))]

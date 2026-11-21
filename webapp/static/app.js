@@ -168,6 +168,37 @@ const SOURCE_LABEL = {
    честно пишет «мало данных», а не процент. */
 const PRECISION_MIN = 5;
 
+/* Доказательство без цитаты — это ссылка, а не доказательство. И ссылка должна
+   вести туда, где данные правда видны: карточки компании по ИНН у DaData нет,
+   `https://dadata.ru/<ИНН>` отдает 404. Для ЕГРЮЛ ведем в сервис ФНС, где ИНН
+   из цитаты вставляется в поле поиска. */
+const EVIDENCE_LABEL = {
+  egrul: "ЕГРЮЛ",
+  userbot: "Telegram",
+  website: "сайт компании",
+  websearch: "поиск в вебе",
+  social: "соцсеть",
+  hh: "hh.ru",
+  email: "почта",
+  phone: "телефон",
+};
+
+function evidenceItem(ev) {
+  const kind = EVIDENCE_LABEL[ev.source_kind] || ev.source_kind || "источник";
+  const quote = (ev.quote || "").trim();
+  const url = ev.url || "";
+  const isRegistry = ev.source_kind === "egrul";
+  const linkText = isRegistry ? "проверить в ФНС" : url.replace(/^https?:\/\//, "");
+  const link = url
+    ? `<a class="ev-link" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(linkText)}</a>`
+    : "";
+  return `<li class="ev-item">
+    <span class="ev-kind">${escapeHtml(kind)}</span>
+    ${quote ? `<span class="ev-quote">${escapeHtml(quote)}</span>` : ""}
+    ${link}
+  </li>`;
+}
+
 /* Точность по источникам — то, ради чего петля и делалась. Пока отметок нет,
    блок скрыт: пустая таблица выглядит как поломка.
 
@@ -894,7 +925,10 @@ async function openLead(companyId) {
   if (lead.vacancy_url) links.push(`<a href="${lead.vacancy_url}" target="_blank" rel="noopener">вакансия-триггер</a>`);
   if (lead.site_url) links.push(`<a href="${lead.site_url}" target="_blank" rel="noopener">страница работодателя</a>`);
   if (lead.domain) links.push(`<a href="https://${lead.domain}" target="_blank" rel="noopener">${escapeHtml(lead.domain)}</a>`);
-  if (lead.inn) links.push(`<a href="https://dadata.ru/${lead.inn}" target="_blank" rel="noopener">карточка ЕГРЮЛ</a>`);
+  // Прямой карточки юрлица по ИНН не существует: `https://dadata.ru/<ИНН>`
+  // отдавал 404, и ссылка «карточка ЕГРЮЛ» вела в пустоту. Ведем в сервис ФНС,
+  // ИНН для поиска показан рядом в блоке «Юридическое лицо».
+  if (lead.inn) links.push(`<a href="https://egrul.nalog.ru/index.html" target="_blank" rel="noopener">проверить ИНН в ФНС</a>`);
   if (links.length) {
     parts.push(`<div class="block"><h3>Ссылки</h3><div style="font-size:13px;display:flex;gap:14px;flex-wrap:wrap">${links.join("")}</div></div>`);
   }
@@ -921,12 +955,7 @@ async function openLead(companyId) {
 
   const firstPerson = lead.people[0];
   if (firstPerson && firstPerson.evidence.length) {
-    const items = firstPerson.evidence
-      .map(
-        (ev) => `<li class="ev-item"><span class="ev-kind">${escapeHtml(ev.source_kind)}</span>
-          <a href="${ev.url}" target="_blank" rel="noopener">${escapeHtml(ev.url)}</a></li>`
-      )
-      .join("");
+    const items = firstPerson.evidence.map(evidenceItem).join("");
     parts.push(`<div class="block"><h3>Доказательства</h3><ul class="ev-list">${items}</ul></div>`);
   }
 
