@@ -177,6 +177,43 @@ def main() -> int:
     checks.append(("компания без ЛПР не пустая",
                    rows and rows[0]["tier"] in ("Тёплый", "Горячий")))
 
+    # --- заказчики без домена: выгрузка одного прогона --------------------
+    # Закупки ломают доменную модель: у заказчика из извещения сайта нет.
+    # Раньше такая компания не попадала в выгрузку вовсе, а если бы попала,
+    # все заказчики слиплись бы в одну карточку с пустым доменом.
+    fresh_db()
+    run = make_run()
+    seed(run, "Тюменский агропедколледж", "",
+         [("Хапикова Раися Салиховна", "контрактный управляющий",
+           [channel("email", "kurtyur@yandex.ru"), channel("phone", "73452456789")])])
+    seed(run, "Дворец культуры", "",
+         [("Троицкий В.С.", "ответственное лицо по закупке",
+           [channel("email", "TroitskiyVS@mosreg.ru")])])
+    other = make_run(days_ago=3)
+    seed(other, "Peleton", "peleton.ru", [("Игорь Пелетонов", "директор",
+                                           [channel("telegram", "@pel")])])
+
+    rows = store.export_rows(limit=50, run_id=run)
+    checks.append(("выгрузка по прогону берёт только его компании", len(rows) == 2))
+    checks.append(("чужая компания из другого прогона не попала",
+                   all(r["company"] != "Peleton" for r in rows)))
+    checks.append(("заказчики без домена не слиплись в одну строку",
+                   len({r["company"] for r in rows}) == 2))
+    checks.append(("почта заказчика в выгрузке",
+                   any(r["email"] == "kurtyur@yandex.ru" for r in rows)))
+    checks.append(("телефон заказчика в выгрузке",
+                   any(r["phone"] == "73452456789" for r in rows)))
+    checks.append(("ФИО из извещения на месте",
+                   any(r["person"] == "Троицкий В.С." for r in rows)))
+
+    rows = store.export_rows(limit=50, run_id=other)
+    checks.append(("прогон с доменами выгружается по своему id",
+                   len(rows) == 1 and rows[0]["company"] == "Peleton"))
+
+    rows = store.export_rows(limit=50)
+    checks.append(("накопленная база без домена заказчиков не показывает",
+                   all(r["company"] != "Дворец культуры" for r in rows)))
+
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:
         print(f"  {'ok' if ok else 'ФЕЙЛ'}  {name}")

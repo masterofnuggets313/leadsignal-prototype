@@ -1111,7 +1111,10 @@ if ($("exportBtn")) {
   // и покажет прогресс, а большой CSV не нужно держать в памяти страницы.
   $("exportBtn").addEventListener("click", () => {
     const query = ($("query").value || "").trim();
-    const url = `/api/export?limit=2000&query=${encodeURIComponent(query)}`;
+    // Выгружаем ровно открытый прогон. Иначе таблица на экране и файл
+    // расходятся: в таблице закупки, в файле компании из прошлых прогонов.
+    const runId = state.run && state.run.id ? `&run_id=${state.run.id}` : "";
+    const url = `/api/export?limit=2000&query=${encodeURIComponent(query)}${runId}`;
     window.open(url, "_blank");
   });
 }

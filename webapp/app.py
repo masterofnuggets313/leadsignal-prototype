@@ -154,14 +154,15 @@ class VerdictRequest(BaseModel):
 
 
 @app.get("/api/export")
-def export_base(query: str = "", limit: int = 500, format: str = "csv"):
+def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: int = 0):
     """База ЛПР по запросу: строка — человек, колонки — каналы.
 
     Это тот самый ответ, ради которого всё делается: «дай базу по нише».
     `format=json` — для интерфейса, `csv` — то, что уходит клиенту.
+    `run_id` выгружает ровно тот прогон, который открыт на экране.
     """
     limit = max(1, min(limit, 5000))
-    rows = store.export_rows(query=query, limit=limit)
+    rows = store.export_rows(query=query, limit=limit, run_id=run_id)
 
     if format == "json":
         return {

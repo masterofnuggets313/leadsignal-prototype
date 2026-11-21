@@ -1136,10 +1136,29 @@ def _domain_family(conn: sqlite3.Connection, domains: list[str]) -> dict[str, di
         f"SELECT id, lower(domain) AS d FROM companies WHERE lower(domain) IN ({marks})",
         domains,
     ).fetchall()
-    domain_of = {row["id"]: row["d"] for row in family}
-    ids = list(domain_of)
+    key_of = {row["id"]: row["d"] for row in family}
+    return _family_core(conn, key_of)
+
+
+def _company_family(conn: sqlite3.Connection, company_ids: list[int]) -> dict[int, dict]:
+    """То же самое, но ключ карточки — компания, а не домен.
+
+    Закупки ломают доменную модель: у заказчика из извещения домена нет вовсе.
+    Если склеивать по домену, все заказчики попадают в один пустой ключ и
+    превращаются в одну карточку. Здесь ключ — id компании, поэтому каждая
+    карточка остается своей.
+    """
+    ids = [int(i) for i in dict.fromkeys(company_ids or []) if i]
     if not ids:
         return {}
+    return _family_core(conn, {i: i for i in ids})
+
+
+def _family_core(conn: sqlite3.Connection, key_of: dict[int, object]) -> dict:
+    """Люди, каналы и температура по карточкам: id компании -> карточка."""
+    if not key_of:
+        return {}
+    ids = list(key_of)
     idmarks = ",".join("?" * len(ids))
 
     people = conn.execute(
@@ -1163,17 +1182,17 @@ def _domain_family(conn: sqlite3.Connection, domains: list[str]) -> dict[str, di
     for channel in channels:
         by_person.setdefault(channel["person_id"], []).append(channel)
 
-    out: dict[str, dict] = {}
+    out: dict = {}
     seen_people: set[tuple] = set()
     seen_company: set[tuple] = set()
 
     for person in people:
-        domain = domain_of.get(person["company_id"], "")
-        key = (domain, (person["full_name"] or "").strip().lower())
+        key_id = key_of.get(person["company_id"], "")
+        key = (key_id, (person["full_name"] or "").strip().lower())
         if key in seen_people:
             continue
         seen_people.add(key)
-        card = out.setdefault(domain, {"people": [], "company_channels": []})
+        card = out.setdefault(key_id, {"people": [], "company_channels": []})
         own: dict[tuple, dict] = {}
         for channel in by_person.get(person["id"], []):
             ckey = ((channel["kind"] or "").lower(), (channel["value"] or "").lower())
@@ -1191,23 +1210,23 @@ def _domain_family(conn: sqlite3.Connection, domains: list[str]) -> dict[str, di
         card["people"].append(item)
 
     for channel in company_channels:
-        domain = domain_of.get(channel["company_id"], "")
-        key = (domain, (channel["kind"] or "").lower(), (channel["value"] or "").lower())
+        key_id = key_of.get(channel["company_id"], "")
+        key = (key_id, (channel["kind"] or "").lower(), (channel["value"] or "").lower())
         if key in seen_company:
             continue
         seen_company.add(key)
-        card = out.setdefault(domain, {"people": [], "company_channels": []})
+        card = out.setdefault(key_id, {"people": [], "company_channels": []})
         card["company_channels"].append(_decorate(channel, "company"))
 
     labels = conn.execute(
         f"SELECT company_id, value FROM statuses WHERE company_id IN ({idmarks})", ids
     ).fetchall()
-    label_of: dict[str, str] = {}
+    label_of: dict = {}
     for row in labels:
         if row["value"]:
-            label_of[domain_of.get(row["company_id"], "")] = row["value"]
+            label_of[key_of.get(row["company_id"], "")] = row["value"]
 
-    for domain, card in out.items():
+    for key_id, card in out.items():
         card["company_channels"].sort(
             key=lambda c: (contact_status_order(c["kind"]), -int(c.get("strength") or 0))
         )
@@ -1223,7 +1242,7 @@ def _domain_family(conn: sqlite3.Connection, domains: list[str]) -> dict[str, di
             for c in card["company_channels"]
         ]
         card["checked_at"] = max((s for s in stamps if s), default="")
-        card["label"] = label_of.get(domain, "")
+        card["label"] = label_of.get(key_id, "")
     return out
 
 
@@ -1232,7 +1251,7 @@ def contact_status_order(kind: str) -> int:
     return CHANNEL_ORDER.get(kind or "", 99)
 
 
-def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
+def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> list[dict]:
     """Компании из накопленной базы — по одной строке на домен.
 
     Это выдача «без сбора»: если десять клиентов просят одно и то же, все
@@ -1245,6 +1264,11 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
     Отбор последнего снимка делает SQL, а не Python: база растёт с каждым
     прогоном, и выгружать её целиком ради дедупликации — путь к тому, что
     на миллионе строк выдача начнёт думать минутами.
+
+    `run_id` переключает выборку на один конкретный прогон. Это нужно там, где
+    домена нет вовсе: заказчики из закупок живут без сайта, и доменная выборка
+    их просто не видит. В этом режиме карточка ключуется компанией, а не
+    доменом.
     """
     tokens = _query_tokens(query)
     # Фильтр по нише отсекает часть строк уже после выборки, поэтому берём
@@ -1252,29 +1276,43 @@ def list_base_companies(limit: int = 50, query: str = "") -> list[dict]:
     fetch = max(limit * 5, limit + 20) if tokens else limit
 
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
-            "       r.created_at"
-            " FROM companies c JOIN runs r ON c.run_id = r.id"
-            " WHERE r.status = 'done' AND c.domain <> ''"
-            # Оставляем только самый свежий снимок каждого домена.
-            "   AND NOT EXISTS ("
-            "     SELECT 1 FROM companies c2 JOIN runs r2 ON c2.run_id = r2.id"
-            "     WHERE lower(c2.domain) = lower(c.domain) AND r2.status = 'done'"
-            "       AND (r2.created_at > r.created_at"
-            "            OR (r2.created_at = r.created_at AND c2.id > c.id))"
-            "   )"
-            " ORDER BY r.created_at DESC, c.id DESC"
-            " LIMIT ?",
-            (fetch,),
-        ).fetchall()
-        domains = sorted({(row["domain"] or "").lower() for row in rows if row["domain"]})
-        family = _domain_family(conn, domains)
+        if run_id:
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
+                "       r.created_at"
+                " FROM companies c JOIN runs r ON c.run_id = r.id"
+                " WHERE r.id = ?"
+                " ORDER BY c.id DESC"
+                " LIMIT ?",
+                (int(run_id), fetch),
+            ).fetchall()
+            family = _company_family(conn, [row["id"] for row in rows])
+        else:
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
+                "       r.created_at"
+                " FROM companies c JOIN runs r ON c.run_id = r.id"
+                " WHERE r.status = 'done' AND c.domain <> ''"
+                # Оставляем только самый свежий снимок каждого домена.
+                "   AND NOT EXISTS ("
+                "     SELECT 1 FROM companies c2 JOIN runs r2 ON c2.run_id = r2.id"
+                "     WHERE lower(c2.domain) = lower(c.domain) AND r2.status = 'done'"
+                "       AND (r2.created_at > r.created_at"
+                "            OR (r2.created_at = r.created_at AND c2.id > c.id))"
+                "   )"
+                " ORDER BY r.created_at DESC, c.id DESC"
+                " LIMIT ?",
+                (fetch,),
+            ).fetchall()
+            domains = sorted({(row["domain"] or "").lower() for row in rows if row["domain"]})
+            family = _domain_family(conn, domains)
 
     out: list[dict] = []
     for row in rows:
         domain = (row["domain"] or "").lower()
-        card = family.get(domain) or {"people": [], "company_channels": []}
+        card = family.get(row["id"] if run_id else domain) or {
+            "people": [], "company_channels": []
+        }
         people = card["people"]
         company_channels = card["company_channels"]
         # Пустая карточка — след таймаута, а не лид. Но пустой последний
@@ -1317,8 +1355,12 @@ _CHANNEL_ORDER = ["telegram", "email", "vk", "github", "habr", "tenchat",
                   "linkedin", "x", "ok", "dzen", "site"]
 
 
-def export_rows(query: str = "", limit: int = 500) -> list[dict]:
+def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict]:
     """База ЛПР в виде таблицы: строка — человек, колонки — каналы.
+
+    `run_id` выгружает ровно то, что человек видит на экране после прогона.
+    Без него выгрузка шла по накопленной базе и возвращала совсем другой
+    список: таблица показывала закупки, а файл — компании из прошлых прогонов.
 
     Зачем отдельно от `list_base_companies`. Тот запрос отвечает «что у нас
     есть» — компаниями и счётчиками. Клиенту нужен другой ответ: кому писать,
@@ -1332,12 +1374,15 @@ def export_rows(query: str = "", limit: int = 500) -> list[dict]:
     Строка сортируется по температуре: горячие наверху. Клиент открывает файл
     и сразу видит, с кого начинать, а не алфавитный список.
     """
-    companies = list_base_companies(limit=limit, query=query)
+    companies = list_base_companies(limit=limit, query=query, run_id=run_id)
     if not companies:
         return []
-    domains = sorted({c["domain"].lower() for c in companies if c["domain"]})
     with connect() as conn:
-        family = _domain_family(conn, domains)
+        if run_id:
+            family = _company_family(conn, [c["id"] for c in companies])
+        else:
+            domains = sorted({c["domain"].lower() for c in companies if c["domain"]})
+            family = _domain_family(conn, domains)
 
     def kind_map(channels) -> dict[str, str]:
         """Разложить каналы по видам.
@@ -1369,7 +1414,7 @@ def export_rows(query: str = "", limit: int = 500) -> list[dict]:
     rows: list[dict] = []
     for company in companies:
         domain = company["domain"].lower()
-        card = family.get(domain) or {
+        card = family.get(company["id"] if run_id else domain) or {
             "people": [], "company_channels": [], "tier": {}, "checked_at": "", "label": "",
         }
         tier = card.get("tier") or {}
