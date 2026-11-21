@@ -41,7 +41,9 @@ class RunRequest(BaseModel):
     area: str = Field(default="msk", pattern="^(msk|ru)$")
     pages: int = Field(default=3, ge=1, le=10)
     min_strength: str = Field(default="warm", pattern="^(hot|warm|weak|micro)$")
-    limit: int = Field(default=10, ge=1, le=40)
+    # Потолок поднят до 200: собранная база закупок больше 40 заказчиков, и
+    # обрезать демо на середине ниш бессмысленно.
+    limit: int = Field(default=10, ge=1, le=200)
     # auto — сбор с переиспользованием базы, base — только выдача из базы,
     # collect — собрать заново, не глядя в базу.
     mode: str = Field(default="auto", pattern="^(auto|base|collect)$")
