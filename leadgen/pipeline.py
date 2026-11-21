@@ -74,6 +74,8 @@ class Pipeline:
         self.contacts_note = ""
         # Почему не искали в Telegram: лимит аккаунта или отсутствие сессии.
         self.telegram_note = ""
+        # Почему не искали во ВКонтакте: нет ключа доступа или ошибка API.
+        self.vk_note = ""
 
         # Адрес userbot'а на машине, где виден Telegram. hh.ru с зарубежного
         # IP отдаёт 451, Telegram с российского недоступен — поэтому половины
@@ -91,6 +93,7 @@ class Pipeline:
         # Почему не искали в Telegram. «Лимит исчерпан» и «никого не нашли» —
         # разные факты, и в карточке они должны выглядеть по-разному.
         self.telegram_note = ""
+        self.vk_note = ""
 
         # Сайт идёт первым: из подвала страницы берётся ИНН, а без него
         # ЕГРЮЛ ищет по названию и находит не то юрлицо.
@@ -113,6 +116,11 @@ class Pipeline:
         # Userbot — единственный способ найти личный Telegram по ФИО.
         # Без сессии шаг просто пропускается, а не имитируется.
         self._enrich_with_userbot(people, company)
+
+        # ВКонтакте: единственный источник, который отвечает на вопрос «кто
+        # работает в этой компании на такой должности». Стоит один запрос на
+        # человека, поэтому ограничен решающими ролями и потолком из конфига.
+        self._enrich_with_vk(people, company)
 
         # Соцсети со страниц сайта: читаем сам профиль и требуем, чтобы в нём
         # были и имя человека, и компания. Иначе однофамилец с тем же логином.
@@ -159,6 +167,8 @@ class Pipeline:
             resolution.reasons.append(self.contacts_note)
         if self.telegram_note:
             resolution.reasons.append(self.telegram_note)
+        if self.vk_note:
+            resolution.reasons.append(self.vk_note)
         return resolution
 
     @staticmethod
@@ -311,6 +321,58 @@ class Pipeline:
             )
             person.evidence.append(
                 Evidence("userbot", top["url"], top.get("bio", "")[:180] or top["note"])
+            )
+
+    def _enrich_with_vk(self, people: list[Person], company: Company) -> None:
+        """Найти профиль ВКонтакте по ФИО и компании.
+
+        Почему отдельно от `social`: там ссылка берется со страницы сайта, и это
+        факт публикации. Здесь профиль ищется запросом к API по фамилии, то есть
+        это гипотеза, которую надо подтвердить компанией в профиле. Разница
+        принципиальная, поэтому и источник другой (`vk_api`), и правило отбора
+        строже: без компании в профиле канал получает силу 1 и пометку.
+
+        Потолок на компанию обязателен: каждый человек — это запрос с паузой
+        0,34 секунды, и на двадцати пяти кандидатах шаг съедал бы десять секунд
+        прогона ради однофамильцев.
+        """
+        if not self.cfg["sources"].get("vk_api", False):
+            return
+
+        from . import vk
+
+        ready, reason = vk.available()
+        if not ready:
+            self.vk_note = f"поиск во ВКонтакте не выполнялся: {reason}"
+            log.info("vk: %s", reason)
+            return
+
+        domain = domain_for(company)
+        cap = int((self.cfg.get("limits") or {}).get("vk_people_per_company", 5))
+        targets = [
+            p for p in people
+            if not any(c.kind == "vk" for c in p.channels)
+            and p.role_class in ("decision_maker", "influencer")
+        ][:cap]
+        if not targets:
+            return
+
+        for person in targets:
+            channel, note = vk.find_channel(
+                person.full_name,
+                company_name=company.name,
+                domain=domain,
+                timeout=self.cfg["limits"]["http_timeout"],
+            )
+            if channel is None:
+                # Причина ошибки API важнее тишины: «ключ не принят» и «профиля
+                # нет» — разные факты, и второй нельзя выдавать за первый.
+                if "VK " in note or "VK_ACCESS_TOKEN" in note:
+                    self.vk_note = f"поиск во ВКонтакте не сработал: {note}"
+                continue
+            person.channels.append(channel)
+            person.evidence.append(
+                Evidence("vk_api", channel.value, note[:180])
             )
 
     def _enrich_with_websearch(self, people: list[Person], company: Company) -> None:

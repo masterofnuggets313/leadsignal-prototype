@@ -11,6 +11,8 @@ const STRENGTH_LABEL = {
   // Компании из готового списка: сигнала найма у них нет, но показывать
   // сырое «list» в колонке «Сигнал» бессмысленно.
   list: "список",
+  // Заказчик из извещения ЕИС: сигнал не найм, а бюджет и названное ЛПР.
+  tender: "закупка",
   "?": "?",
 };
 
@@ -544,9 +546,9 @@ function renderTable() {
     .map((lead) => {
       const share = lead.trigger_share;
       const strength = lead.strength || "?";
-      // У компаний из списка нет данных о найме. «0 / —» в этой колонке
-      // читается как «вакансий нет», то есть как сигнал, которого не было.
-      const hasHiring = strength !== "list";
+      // У компаний из списка и из закупок нет данных о найме. «0 / —» в этой
+      // колонке читается как «вакансий нет», то есть как сигнал, которого не было.
+      const hasHiring = strength !== "list" && strength !== "tender";
       const statusOptions = Object.entries(state.labels)
         .map(
           ([value, label]) =>

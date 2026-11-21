@@ -109,11 +109,21 @@ def score_person(person: Person, cfg: dict) -> tuple[float, int, list[str]]:
     score = sum(weight * value for weight, value in parts) / total_weight if total_weight else 0.0
 
     min_sources = cfg["scoring"]["min_sources_for_full_score"]
-    if sources_agree < min_sources:
+    # Потолок нужен против догадок: один шаблон почты не должен выглядеть как
+    # подтвержденный контакт. К официальной публикации он не применяется, иначе
+    # извещение закупки, где заказчик сам назвал ФИО, почту и телефон, получает
+    # оценку ниже двух догадок. Список таких источников задается в конфиге.
+    primary = set(cfg["scoring"].get("primary_sources") or ())
+    if sources_agree < min_sources and not (kinds & primary):
         cap = cfg["scoring"]["score_cap_below_min_sources"]
         if score > cap:
             score = cap
             reasons.append(f"score ограничен {cap}: меньше {min_sources} независимых источников")
+    elif sources_agree < min_sources and (kinds & primary):
+        reasons.append(
+            f"источник {', '.join(sorted(kinds & primary))} официальный: "
+            "потолок по числу источников не применялся"
+        )
 
     if person.role_class == "decision_maker":
         reasons.append(f"роль «{person.role}» относится к решающим")

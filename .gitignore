@@ -18,6 +18,10 @@ out/
 out_demo/
 out_hh/
 screenshots/
+
+# Собранные извещения ЕИС: ФИО, почты и телефоны ответственных лиц.
+# Это персональные данные, в git им не место.
+data/tenders.json
 run.log
 server.log
 

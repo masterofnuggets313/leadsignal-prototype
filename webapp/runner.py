@@ -25,6 +25,7 @@ from leadgen.hh import (  # noqa: E402
     hiring_signals,
 )
 from leadgen.browser import close as close_browser  # noqa: E402
+from leadgen import tenders  # noqa: E402
 from leadgen.companies import load_list  # noqa: E402
 from leadgen.verdicts import apply_to_resolution  # noqa: E402
 from leadgen.pipeline import Pipeline, load_config  # noqa: E402
@@ -153,6 +154,54 @@ def collect(
                     f"ни одна компания не дотянула до сигнала «{min_strength}»",
                 )
                 return
+
+        if source == "tenders":
+            # Закупки ЕИС. Сбор идет отдельной командой на машине с доступом к
+            # порталу: с датацентрового адреса он не отвечает даже на TCP.
+            # Здесь только чтение готового файла и сборка карточек.
+            path = (cfg.get("sources") or {}).get("tenders_file") or "data/tenders.json"
+            target = Path(path)
+            notices = tenders.load(target if target.is_absolute() else BASE / target)
+            if not notices:
+                finish_run(
+                    run_id,
+                    "error",
+                    f"нет собранных закупок: {path}. Сначала python tenders_fetch.py --query ...",
+                )
+                return
+            unique = tenders.unique_customers(notices)
+            signals = tenders.to_signals(unique)[:limit]
+            progress(
+                run_id,
+                f"Закупки: {len(signals)} заказчиков из {len(notices)} извещений. "
+                "Сайты не обхожу, контакт уже в извещении…",
+            )
+            manual = get_verdicts()
+            for index, signal in enumerate(signals, start=1):
+                notice = signal.notice
+                resolution = tenders.build_resolution(notice, cfg)
+                apply_to_resolution(resolution, manual, cfg)
+                company_id = add_company(
+                    run_id,
+                    signal,
+                    None,
+                    egrul_note=f"заказчик из извещения {notice.reg_number}",
+                    company_channels=resolution.company_channels,
+                )
+                if resolution.person is not None:
+                    add_person(company_id, resolution.person, resolution)
+                contact = notice.contact_person or "без ФИО"
+                progress(
+                    run_id,
+                    f"[{index}/{len(signals)}] {signal.company[:40]}: {contact}, "
+                    f"{resolution.verdict}",
+                )
+            finish_run(
+                run_id,
+                "done",
+                f"закупки: {len(signals)} заказчиков, извещений в файле: {len(notices)}",
+            )
+            return
 
         pipeline = Pipeline(cfg)
 

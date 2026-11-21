@@ -13,6 +13,9 @@ limits:
   http_timeout: 12
   request_delay: 1.0
   max_candidates_per_company: 25
+  # Сколько человек на компанию проверять во ВКонтакте. Каждый человек — это
+  # запрос к API с паузой, поэтому проверяются только решающие роли.
+  vk_people_per_company: 5
 
 sources:
   website: true
@@ -22,6 +25,10 @@ sources:
   email_patterns: true
   telegram: true
   social: true         # vk, github, habr и прочие со страниц
+  # Поиск людей через VK API: компания и должность в профиле. Нужен ключ
+  # доступа ПОЛЬЗОВАТЕЛЯ в VK_ACCESS_TOKEN (сервисный ключ не подходит).
+  # Выключено, пока ключа нет: источник честно пишет причину в карточку.
+  vk_api: false
   profiles: true       # читать сам профиль: имя + компания в тексте
   websearch: true      # поиск профилей по ФИО (нужен адрес без капчи)
   render: true         # headless-браузер, если GET отдал заглушку
@@ -32,9 +39,14 @@ sources:
   #   ssh <host> /path/.venv/bin/python /path/tg_find.py
   # Пусто — искать локально (нужна сессия Telethon на этой же машине).
   userbot_remote: ""
-  # Сигналы: hh (нужен российский IP) или list (готовый список компаний).
+  # Сигналы: hh (нужен российский IP), list (готовый список компаний) или
+  # tenders (заказчики из извещений ЕИС, собранные tenders_fetch.py).
   signals: hh
   company_list: data/companies.csv
+  # Файл с собранными закупками. Сбор идет отдельной командой на машине, у
+  # которой есть доступ к zakupki.gov.ru: с датацентрового адреса портал не
+  # отвечает даже на TCP, поэтому на VPS этот шаг не выполняется.
+  tenders_file: data/tenders.json
 
 verify:
   email_mx: true
@@ -59,6 +71,10 @@ scoring:
     recency: 0.15
   min_sources_for_full_score: 2
   score_cap_below_min_sources: 0.5
+  # Источники, где контакт опубликован по закону или официально. Для них потолок
+  # по числу источников не применяется: извещение закупки называет ФИО, почту и
+  # телефон, и это не догадка, даже если источник один.
+  primary_sources: [tender]
   accept_threshold: 0.7
 
 llm:

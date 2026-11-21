@@ -295,6 +295,9 @@ tbody tr:last-child td { border-bottom: none; }
 /* Компании из готового списка: сигнала найма нет, но чип должен выглядеть
    как чип, иначе колонка «Сигнал» разваливается по высоте. */
 .chip.list { background: rgba(76, 141, 255, 0.14); color: var(--accent); }
+/* Заказчик из извещения ЕИС: сигнал другой природы (бюджет и названное ЛПР),
+   поэтому и цвет другой, иначе он читается как компания из списка. */
+.chip.tender { background: rgba(45, 212, 191, 0.14); color: #2dd4bf; }
 
 .num { font-variant-numeric: tabular-nums; font-family: var(--mono); font-size: 13px; }
 .num .sub { color: var(--dim); font-size: 11px; }
