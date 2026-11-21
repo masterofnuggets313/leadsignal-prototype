@@ -15,6 +15,7 @@ from pathlib import Path
 DB_PATH = Path(__file__).resolve().parent / "data.sqlite3"
 
 from leadgen import contact_status  # noqa: E402
+from leadgen import phones  # noqa: E402
 from leadgen import tier as tier_mod  # noqa: E402
 from leadgen.models import CHANNEL_ORDER  # noqa: E402
 
@@ -1065,8 +1066,6 @@ def _decorate(channel, level: str = "person") -> dict:
     сегодняшнего дня: `verified` превращается в `probable`, когда истекает
     срок. Хранить его в базе значило бы держать вчерашнюю правду.
     """
-    from leadgen import phones
-
     item = dict(channel)
     item["status"] = contact_status.status(item, level)
     item["status_label"] = contact_status.STATUS_LABELS[item["status"]]

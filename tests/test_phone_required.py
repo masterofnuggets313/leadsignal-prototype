@@ -211,8 +211,8 @@ def main() -> int:
         run_id = int(cur.lastrowid)
     seed(run_id, "Acme", "acme.ru", [phone("74951234567", strength=1)],
          [phone("74951234567", strength=2)])
-    seed(run_id, "Beta", "beta.ru", [],
-         [phone("78129876543", strength=2)])
+    beta_id = seed(run_id, "Beta", "beta.ru", [],
+                   [phone("78129876543", strength=2)])
     rows = {row["company"]: row for row in store.export_rows()}
     checks.append(("у человека без своего номера стоит номер компании",
                    rows["Beta"]["phone"] == "78129876543"))
@@ -220,6 +220,14 @@ def main() -> int:
                    rows["Beta"]["phone_owner"] == "компании"))
     checks.append(("колонка владельца в выгрузке",
                    any(key == "phone_owner" for key, _ in store.EXPORT_COLUMNS)))
+
+    # Карточка лида: именно она падала с 500, когда номер появился, а импорт
+    # модуля телефонов жил только внутри другой функции.
+    card = store.get_lead(beta_id)
+    checks.append(("карточка отдается без ошибки", isinstance(card, dict)))
+    checks.append(("номер в карточке читаемый",
+                   card.get("phone_pretty") == "+7 812 987-65-43"))
+    checks.append(("владелец в карточке", card.get("phone_owner") == "компании"))
 
     print("\n[агент: верный номер не отвергается]")
     ledger = Ledger()
