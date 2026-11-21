@@ -48,6 +48,15 @@ TEAM_LINK_HINTS = (
     "контакт", "contact", "реквизит", "requisit", "реквизиты",
 )
 
+# Страница контактов идет в обход первой: на ней телефон, а без телефона
+# карточка не готова к продаже. Раньше она конкурировала за 4 слота с
+# «о нас» и «команда» и часто проигрывала, оставаясь непрочитанной.
+CONTACT_LINK_HINTS = ("контакт", "contact", "связаться", "rekvizit", "реквизит")
+
+# Если номер не нашелся на обойденных страницах, идем прямо по типовым
+# адресам. Пять запросов дешевле, чем лид без телефона.
+PHONE_PATHS = ("/contacts", "/kontakty", "/contact", "/contacts/", "/o-kompanii/kontakty")
+
 # Если ИНН не нашёлся по ссылкам, пробуем типовые адреса напрямую.
 REQUISITES_PATHS = ("/contacts", "/requisites", "/rekvizity", "/about", "/o-kompanii")
 
@@ -150,8 +159,15 @@ def fetch(url: str, timeout: int = 12, allow_render: bool = True) -> Page | None
 
 
 def find_team_links(soup: BeautifulSoup, base_url: str, limit: int = 4) -> list[str]:
+    """Страницы, которые стоит обойти: сначала контакты, потом команда.
+
+    Порядок задан не удобством, а ценой пропуска: на странице контактов лежит
+    телефон и ИНН, на странице команды — люди. Без телефона лид не готов,
+    поэтому контакты получают первые слоты и не вытесняются разделом «о нас».
+    """
     base_host = urlparse(base_url).netloc
-    found: list[str] = []
+    contacts: list[str] = []
+    others: list[str] = []
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if href.startswith(("mailto:", "tel:", "#", "javascript:")):
@@ -160,11 +176,13 @@ def find_team_links(soup: BeautifulSoup, base_url: str, limit: int = 4) -> list[
         if urlparse(full).netloc != base_host:
             continue
         probe = f"{href} {a.get_text(' ', strip=True)}".lower()
-        if any(hint in probe for hint in TEAM_LINK_HINTS) and full not in found:
-            found.append(full)
-        if len(found) >= limit:
-            break
-    return found
+        if any(hint in probe for hint in CONTACT_LINK_HINTS):
+            if full not in contacts:
+                contacts.append(full)
+        elif any(hint in probe for hint in TEAM_LINK_HINTS):
+            if full not in others:
+                others.append(full)
+    return (contacts[:2] + others)[:limit]
 
 
 def _text_blocks(soup: BeautifulSoup) -> list[tuple[str, object]]:
@@ -223,7 +241,43 @@ def _phones_in(tag) -> list[str]:
         for a in tag.find_all("a", href=True)
         if a["href"].lower().startswith("tel:")
     ]
-    return phones.extract_any(tag.get_text(" ", strip=True), tel_links)
+    found = phones.extract_any(tag.get_text(" ", strip=True), tel_links)
+    for extra in _markup_phones(tag):
+        if extra not in found:
+            found.append(extra)
+    return found
+
+
+# Номер в микроразметке: schema.org, микроформаты и data-атрибуты виджетов.
+# Часть сайтов не пишет телефон в текст вообще, он есть только в `content`
+# или в JSON-LD, и без этого шага компания выглядела как «телефона нет».
+_PHONE_ATTRS = ("data-phone", "data-tel", "data-telephone", "data-phone-number")
+_LD_TELEPHONE_RE = re.compile(r'"telephone"\s*:\s*"?([+0-9()\-\s]{7,25})"?')
+
+
+def _markup_phones(scope) -> list[str]:
+    """Номера из атрибутов и JSON-LD. Возвращает уже нормализованные."""
+    raw: list[str] = []
+
+    for tag in scope.find_all(attrs={"itemprop": "telephone"}):
+        raw.append(tag.get("content") or tag.get_text(" ", strip=True))
+
+    for name in _PHONE_ATTRS:
+        for tag in scope.find_all(attrs={name: True}):
+            raw.append(str(tag.get(name) or ""))
+
+    for script in scope.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if "telephone" not in text:
+            continue
+        raw.extend(_LD_TELEPHONE_RE.findall(text))
+
+    out: list[str] = []
+    for value in raw:
+        num = phones.normalize_any(value)
+        if num and num not in out:
+            out.append(num)
+    return out
 
 
 def _is_contact_page(url: str) -> bool:
@@ -352,6 +406,10 @@ class WebsiteSource:
         self.company_social: dict[tuple[str, str], dict] = {}
         # Мобильные с сайта: вход в поиск Telegram по номеру.
         self.company_phones: dict[str, dict] = {}
+        # Любые номера с сайта, включая городские. Отдельно от мобильных:
+        # в Telegram по городскому не пробиться, но звонить по нему можно,
+        # и без него лид остается без единственного канала, который продает.
+        self.all_phones: dict[str, dict] = {}
         # Общие номера (подвал, страница контактов). Хранятся отдельно, чтобы
         # потом отобрать их у сотрудников, а не выдать общий номер за личный.
         self.general_phones: dict[str, dict] = {}
@@ -439,13 +497,31 @@ class WebsiteSource:
             if phone not in self.company_phones:
                 self.company_phones[phone] = {"phone": phone, "url": page_url}
 
-        # Общие номера: подвал и страница контактов. Именно они не должны
+        # Любой номер страницы. `tel:`-ссылка машинная, ей верим первой,
+        # остальное добираем из текста и микроразметки.
+        page_phones = phones.extract_any(soup.get_text(" ", strip=True), tel_links)
+        for extra in _markup_phones(soup):
+            if extra not in page_phones:
+                page_phones.append(extra)
+        for phone in page_phones:
+            if phone not in self.all_phones:
+                self.all_phones[phone] = {"phone": phone, "url": page_url}
+
+        # Общие номера: подвал, шапка и страница контактов. Именно они не должны
         # достаться сотруднику — «номер рядом с фамилией» и «номер компании»
         # выглядят одинаково, пока не знаешь, откуда он взят.
+        #
+        # Шапка добавлена не для полноты: на большинстве сайтов малого бизнеса
+        # телефон есть только там, а подвал пустой. Без шапки такие компании
+        # попадали в базу как «телефона нет».
         general: list[str] = []
         footer = soup.find("footer")
         if footer is not None:
             general += _phones_in(footer)
+        for header in soup.find_all(["header"]):
+            general += _phones_in(header)
+        for block in soup.find_all(attrs={"class": re.compile(r"header|topbar|top-line|shapka", re.I)}):
+            general += _phones_in(block)
         if _is_contact_page(page_url):
             general += _phones_in(soup)
         for phone in general:
@@ -508,6 +584,7 @@ class WebsiteSource:
         self.company_emails = {}
         self.company_social = {}
         self.company_phones = {}
+        self.all_phones = {}
         self.general_phones = {}
         self.person_phones = set()
         site = (company.site or "").strip()
@@ -558,6 +635,22 @@ class WebsiteSource:
 
         if not people and not self.last_note:
             self.last_note = "на страницах нет карточек с ролями"
+
+        # Последняя попытка за телефоном. Номер не нашелся на обойденных
+        # страницах — идем прямо по типовым адресам контактов. Пропущенный
+        # номер дороже пяти лишних запросов: без него карточка не продается.
+        if not self.all_phones and not self.general_phones:
+            base = site.rstrip("/")
+            for path in PHONE_PATHS:
+                time.sleep(delay)
+                sub = fetch(base + path, timeout, allow_render=allow_render)
+                if sub is None or sub.status_code >= 400:
+                    continue
+                self._collect_company_channels(
+                    BeautifulSoup(sub.text, "html.parser"), base + path, []
+                )
+                if self.all_phones or self.general_phones:
+                    break
 
         # Последняя попытка найти ИНН: типовые адреса реквизитов.
         if not self.last_inn:

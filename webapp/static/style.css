@@ -975,3 +975,59 @@ a:hover { text-decoration: underline; }
 .ch-rejected { font-size: 11px; color: var(--dim); margin-top: 6px; }
 .company-card { border-style: dashed; }
 .company-card .person-name { font-size: 13px; color: var(--muted); }
+
+/* ---------- телефон в карточке ---------- */
+
+/* Телефон стоит выше списка каналов, потому что это единственный контакт,
+   который продает. Оформление подчинено одной задаче: номер видно сразу,
+   а принадлежность нельзя не заметить. */
+
+.phone-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin: 10px 0 12px;
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+
+.phone-line.is-personal {
+  border-left-color: var(--ok);
+}
+
+.phone-line.is-missing {
+  border-left-color: var(--hot);
+  color: var(--muted);
+}
+
+.phone-cap {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.phone-num {
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.phone-line.is-personal .phone-num {
+  color: var(--ok);
+}
+
+.phone-line.is-missing .phone-num {
+  color: var(--hot);
+}
+
+.phone-owner {
+  font-size: 12px;
+  color: var(--muted);
+}

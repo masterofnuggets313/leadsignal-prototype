@@ -158,6 +158,15 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv"):
                 "rows": len(rows),
                 "with_person": sum(1 for r in rows if r["person"]),
                 "with_phone": sum(1 for r in rows if r.get("phone")),
+                # Личный номер и номер компании — разные вещи. Первый означает
+                # звонок человеку, второй разговор с reception, и клиент должен
+                # видеть пропорцию до того, как начнет обзвон.
+                "with_personal_phone": sum(
+                    1 for r in rows if r.get("phone_owner") == "личный"
+                ),
+                "with_company_phone": sum(
+                    1 for r in rows if r.get("phone_owner") == "компании"
+                ),
                 "with_telegram": sum(1 for r in rows if r["telegram"]),
                 "with_email": sum(1 for r in rows if r["email"]),
                 "with_socials": sum(1 for r in rows if r["socials"]),

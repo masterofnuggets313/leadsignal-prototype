@@ -26,6 +26,16 @@ TIER_HINTS = {
     "empty": "ЛПР не найден — компания в базе, но заходить некуда",
 }
 
+# Подсказка по телефону. Отдельно от температуры, потому что телефон — это не
+# «еще один канал», а условие сделки: без номера лид не готов, чем бы он ни
+# был подтвержден. Клиент должен видеть это одной строкой, а не выяснять по
+# пустой ячейке в выгрузке.
+PHONE_HINTS = {
+    "личный": "звонить: номер относится к человеку",
+    "компании": "звонить в компанию и просить этого человека по имени",
+    "": "телефона нет: сначала добрать номер, иначе лид не готов",
+}
+
 # Каналы, которые считаются личной точкой входа. Телефон здесь есть, хотя он
 # и не бывает «подтверждён»: номер рядом с ФИО — это уже звонок, а не догадка.
 _PERSONAL_KINDS = {"telegram", "phone", "email", "whatsapp"}
@@ -77,6 +87,27 @@ def classify(people: list[dict], company_channels: list[dict],
         if channel.get("status") != "rejected":
             kinds.add(channel.get("kind") or "")
 
+    # Чей номер. Личный важнее: звонок сразу человеку, без разговора с
+    # reception. Отклонённые и гипотезы не считаются, иначе «номер есть»
+    # будет означать «номер, которого нет».
+    phone_owner = ""
+    for person in people:
+        for channel in _person_channel_dicts(person):
+            if (
+                channel.get("kind") == "phone"
+                and channel.get("status") != "rejected"
+                and not channel.get("guessed")
+            ):
+                phone_owner = "личный"
+                break
+        if phone_owner:
+            break
+    if not phone_owner:
+        for channel in company_channels:
+            if channel.get("kind") == "phone" and channel.get("status") != "rejected":
+                phone_owner = "компании"
+                break
+
     has_person = bool(people)
     if personal_verified:
         tier = "hot"
@@ -100,6 +131,14 @@ def classify(people: list[dict], company_channels: list[dict],
     if company_verified:
         priority += 15
         reasons.append(f"корпоративных каналов подтверждено: {company_verified}")
+    # Телефон — не украшение списка каналов, а условие звонка. Поэтому он
+    # поднимает приоритет выше, чем любая почта, и отдельной строкой.
+    if phone_owner == "личный":
+        priority += 20
+        reasons.append("есть личный номер: можно звонить человеку")
+    elif phone_owner == "компании":
+        priority += 15
+        reasons.append("есть номер компании: вход через reception")
     if decision_maker:
         priority += 10
         reasons.append("есть ЛПР")
@@ -118,12 +157,16 @@ def classify(people: list[dict], company_channels: list[dict],
         "tier_order": TIER_ORDER[tier],
         "priority": priority,
         "priority_reasons": reasons,
+        "phone_owner": phone_owner,
+        "phone_ready": bool(phone_owner),
+        "phone_hint": PHONE_HINTS[phone_owner],
         "counters": {
             "people": len(people),
             "personal_channels": personal_usable,
             "personal_verified": personal_verified,
             "company_channels_verified": company_verified,
             "channel_kinds": distinct,
+            "has_phone": bool(phone_owner),
             # Какие именно типы есть — по этому списку работает фильтр
             # «только телефоны» / «только мессенджеры».
             "kinds": sorted(k for k in kinds if k),

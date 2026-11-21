@@ -5,10 +5,35 @@ import logging
 
 from .models import Company, Person, Resolution
 from .normalize import translit
+from . import contact_status
 
 log = logging.getLogger(__name__)
 
 ROLE_MATCH = {"decision_maker": 1.0, "influencer": 0.5, "unknown": 0.15}
+
+
+def recency_factor(person: Person) -> float | None:
+    """Свежесть канала по датам находки и проверки. None — дат нет.
+
+    Раньше здесь стояла константа 0.8, и это было 15% score, выдуманные
+    одинаково для всех. Проект построен на честных цифрах, поэтому лучше
+    не учитывать свежесть вовсе, чем подставлять среднее.
+
+    Считается по самому свежему каналу: если хотя бы один канал проверен
+    недавно, человек актуален. Коэффициент падает от 1.0 до 0.2 по мере
+    расхода срока жизни этого канала.
+    """
+    worst = None
+    for channel in person.channels:
+        age = contact_status.age_days(channel)
+        if age is None:
+            continue
+        ttl = contact_status.ttl_days(channel) or 180
+        ratio = age / ttl if ttl else 1.0
+        worst = ratio if worst is None else min(worst, ratio)
+    if worst is None:
+        return None
+    return round(max(0.2, 1.0 - 0.8 * min(1.0, worst)), 3)
 
 
 def _name_tokens(full_name: str) -> set[str]:
@@ -64,14 +89,24 @@ def score_person(person: Person, cfg: dict) -> tuple[float, int, list[str]]:
     role_match = ROLE_MATCH.get(person.role_class, 0.15)
     best_strength = max([c.strength for c in person.channels if not c.guessed] or [0])
     channel_validity = min(1.0, best_strength / 2.0)
-    recency = 0.8  # в прототипе нет дат публикации — занижаем намеренно
 
-    score = (
-        weights["source_agreement"] * source_agreement
-        + weights["role_match"] * role_match
-        + weights["channel_validity"] * channel_validity
-        + weights["recency"] * recency
-    )
+    # Взвешенное среднее по тем составляющим, которые известны. Если дат нет,
+    # вес свежести не подставляется нулем (это занизило бы всех одинаково) и
+    # не выдумывается константой: он просто выходит из расчета, а в причинах
+    # появляется строка об этом.
+    parts: list[tuple[float, float]] = [
+        (weights["source_agreement"], source_agreement),
+        (weights["role_match"], role_match),
+        (weights["channel_validity"], channel_validity),
+    ]
+    recency = recency_factor(person)
+    if recency is None:
+        reasons.append("дата публикации неизвестна: свежесть в score не учитывалась")
+    else:
+        parts.append((weights["recency"], recency))
+
+    total_weight = sum(weight for weight, _ in parts)
+    score = sum(weight * value for weight, value in parts) / total_weight if total_weight else 0.0
 
     min_sources = cfg["scoring"]["min_sources_for_full_score"]
     if sources_agree < min_sources:

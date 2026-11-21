@@ -135,6 +135,14 @@ class Pipeline:
 
         resolution = build_resolution(company, people, self.cfg)
         resolution.company_channels = self._company_channels(company)
+        # Телефон проверяется последним и отдельной строкой: это не «еще один
+        # канал», а условие готовности лида. Без номера карточка не продается,
+        # и клиент должен увидеть это в причинах, а не догадаться по пустой
+        # колонке в таблице.
+        if not resolution.phone:
+            resolution.reasons.append(
+                "телефона нет ни у человека, ни у компании: лид не готов к звонку"
+            )
         if self.website.last_note and not resolution.best_channel:
             resolution.reasons.append(self.website.last_note)
         # Отдельно и явно: «поиск не работал» — не то же самое, что «не нашлось».
@@ -574,9 +582,10 @@ class Pipeline:
                 )
             )
 
-        # Телефоны компании. Два уровня достоверности: номер со страницы
-        # контактов опубликован намеренно (факт), номер, найденный где-то ещё, —
-        # тоже факт публикации, но не факт, что это телефон для продаж.
+        # Телефоны компании. Три уровня достоверности: номер со страницы
+        # контактов или из шапки опубликован намеренно (факт), номер из любого
+        # другого места сайта тоже факт публикации, но не факт, что это номер
+        # для продаж.
         for phone, item in list(self.website.general_phones.items())[:2]:
             channels.append(
                 Channel(
@@ -585,7 +594,7 @@ class Pipeline:
                     source_kind="website",
                     source_url=item["url"],
                     is_valid=True,
-                    check_note="номер опубликован компанией: подвал или страница контактов",
+                    check_note="номер опубликован компанией: шапка, подвал или страница контактов",
                     guessed=False,
                     strength=2,
                 )
@@ -601,6 +610,28 @@ class Pipeline:
                     source_url=item["url"],
                     is_valid=True,
                     check_note="номер найден на сайте компании",
+                    guessed=False,
+                    strength=1,
+                )
+            )
+        # Городские и 8-800, которые не попали ни в общие, ни в мобильные.
+        # Раньше они терялись целиком: карточка компании оставалась без
+        # телефона, хотя номер был на сайте в разделе реквизитов.
+        for phone, item in list(self.website.all_phones.items())[:3]:
+            if (
+                phone in self.website.general_phones
+                or phone in self.website.company_phones
+                or phone in self.website.person_phones
+            ):
+                continue
+            channels.append(
+                Channel(
+                    kind="phone",
+                    value=phone,
+                    source_kind="website",
+                    source_url=item["url"],
+                    is_valid=True,
+                    check_note="номер найден на странице сайта",
                     guessed=False,
                     strength=1,
                 )

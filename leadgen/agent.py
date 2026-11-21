@@ -61,6 +61,7 @@ MAX_REDIRECT_NOTE = "повторное скачивание запрещено,
 # тот же `http_get` используют краулер сайтов и проверка почт. Здесь — только
 # реэкспорт, чтобы у агента была одна точка вызова.
 from .netguard import check_url  # noqa: E402,F401  (реэкспорт для тестов и драйвера)
+from . import phones  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -142,10 +143,23 @@ class Ledger:
         Это проверка на выдумку контакта: канал, которого нет ни в одном
         скачанном документе, существовать не может — даже если модель в нём
         уверена.
+
+        Телефон сравнивается по цифрам, а не по строке. Модель приводит номер
+        к нормальному виду (`8 495 123 45 67`), на странице он записан иначе
+        (`+7 (495) 123 45 67`), и построчное сравнение отвергало верную
+        находку как выдумку.
         """
         needle = (value or "").strip().lstrip("@").lower()
         if len(needle) < 3:
             return None
+
+        if phones.looks_like_phone(needle):
+            for url, text in self._texts.items():
+                for found in phones.extract_any(text):
+                    if phones.same_number(found, needle):
+                        return url
+            return None
+
         for url, text in self._texts.items():
             if needle in text.lower():
                 return url
@@ -668,6 +682,32 @@ def build_model() -> Model | None:
 # --------------------------------------------------------------------------
 
 
+def _name_tokens(full_name: str) -> list[str]:
+    """Токены ФИО для поиска человека в тексте страницы.
+
+    Порядок в русском ФИО — фамилия, имя, отчество, поэтому брать последний
+    токен нельзя: это отчество. Оно встречается на странице только вместе с
+    полным ФИО, и проверка «Иванов Иван Петрович» отвергала верную находку
+    на странице с подписью «Иванов Иван», а страницу с одним словом
+    «Петрович» принимала за доказательство.
+    """
+    return [token for token in re.split(r"[\s.]+", full_name or "") if len(token) >= 3]
+
+
+def _name_on_page(full_name: str, ledger: Ledger) -> bool:
+    """Нашлось ли ФИО в скачанных страницах.
+
+    Требуется совпадение 2 токенов. Одного мало: фамилия «Иванов» есть в
+    названии «ООО Иванов и партнеры», и это не человек. Двух достаточно,
+    потому что имя и фамилия рядом в тексте почти всегда означают его.
+    """
+    tokens = _name_tokens(full_name)
+    if not tokens:
+        return ledger.contains(full_name) is not None
+    matched = sum(1 for token in tokens if ledger.contains(token) is not None)
+    return matched >= min(2, len(tokens))
+
+
 def validate_findings(final: Any, ledger: Ledger) -> tuple[bool, str]:
     """Проверить итог агента. Возвращает (годен, причина отказа).
 
@@ -731,9 +771,7 @@ def validate_findings(final: Any, ledger: Ledger) -> tuple[bool, str]:
 
     if isinstance(person, dict) and person.get("full_name"):
         name = str(person["full_name"]).strip()
-        # Фамилию достаточно: в тексте ФИО часто разорвано вёрсткой.
-        surname = name.split()[-1] if len(name.split()) > 1 else name
-        if ledger.contains(surname) is None:
+        if not _name_on_page(name, ledger):
             return False, f"человек {name!r} не встречается ни в одной скачанной странице"
 
     return True, ""

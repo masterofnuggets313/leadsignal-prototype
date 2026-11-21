@@ -343,7 +343,9 @@ function hasKind(lead, kind) {
   // Запасной путь для строк, собранных не через classify (старые прогоны).
   if (kind === "telegram") return Boolean(lead.company_tg || lead.best_kind === "telegram");
   if (kind === "email") return Boolean(lead.company_mail || lead.best_kind === "email");
-  if (kind === "phone") return Boolean(lead.company_phone || lead.best_kind === "phone");
+  if (kind === "phone") {
+    return Boolean(lead.phone_ready || lead.company_phone || lead.best_kind === "phone");
+  }
   return false;
 }
 
@@ -749,8 +751,29 @@ function contactsBlock(lead) {
       </div>`
     : "";
 
+  // Телефон отдельной строкой над всем остальным. Это не «еще один канал»:
+  // без номера лид не продается, и клиент должен увидеть номер и его
+  // принадлежность сразу, а не искать в списке каналов.
+  const phoneOwner = lead.phone_owner || "";
+  const phoneLine = lead.phone
+    ? `<div class="phone-line${phoneOwner === "личный" ? " is-personal" : ""}">
+        <span class="phone-cap">Телефон</span>
+        <a class="phone-num" href="tel:${escapeHtml(lead.phone)}">${escapeHtml(
+          lead.phone_pretty || lead.phone
+        )}</a>
+        <span class="phone-owner">${
+          phoneOwner === "личный" ? "личный номер" : "номер компании"
+        }</span>
+      </div>`
+    : `<div class="phone-line is-missing">
+        <span class="phone-cap">Телефон</span>
+        <span class="phone-num">нет</span>
+        <span class="phone-owner">сначала добрать номер, иначе лид не готов</span>
+      </div>`;
+
   return `<div class="block contacts-block">
     <h3>Контакты</h3>
+    ${phoneLine}
     ${summaryLine}
     <div class="ch-legend">
       <span><b>✓ подтверждён</b> — проверка вернула «да»</span>

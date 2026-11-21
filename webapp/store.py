@@ -485,6 +485,27 @@ def list_leads(run_id: int) -> list[dict]:
     return result
 
 
+def _best_phone(people: list[dict], company_channels: list[dict]) -> tuple[str, str]:
+    """Лучший номер карточки и его владелец.
+
+    Сначала личный номер человека, потом номер компании. Обратный порядок
+    означал бы, что у компании с общим номером и найденным ЛПР в карточке
+    виден reception, и продавец звонит не тому, к кому шел.
+    """
+    for person in people:
+        for channel in person.get("channels") or []:
+            if (
+                channel.get("kind") == "phone"
+                and channel.get("status") != "rejected"
+                and not channel.get("guessed")
+            ):
+                return channel.get("value") or "", "личный"
+    for channel in company_channels:
+        if channel.get("kind") == "phone" and channel.get("status") != "rejected":
+            return channel.get("value") or "", "компании"
+    return "", ""
+
+
 def get_lead(company_id: int) -> dict | None:
     with connect() as conn:
         company = conn.execute(
@@ -537,6 +558,15 @@ def get_lead(company_id: int) -> dict | None:
         )
     ]
     data.update(tier_mod.classify(result_people, data["company_channels"]))
+    # Телефон отдельным полем карточки: это первое, что нужно продавцу, и
+    # единственное, без чего лид не работает. Личный номер важнее общего,
+    # но чей именно — подписано рядом.
+    phone, phone_owner = _best_phone(result_people, data["company_channels"])
+    data["phone"] = phone
+    data["phone_pretty"] = phones.pretty(phone) if phone else ""
+    data["phone_ready"] = bool(phone)
+    if phone_owner:
+        data["phone_owner"] = phone_owner
     data["arbiter"] = get_arbiter(company_id)
     data["status"] = status["value"] if status else "new"
     return data
@@ -1330,6 +1360,7 @@ def export_rows(query: str = "", limit: int = 500) -> list[dict]:
                 "score": "",
                 "verdict": "",
                 "phone": company_kinds.get("phone", ""),
+                "phone_owner": "компании" if company_kinds.get("phone") else "",
                 "telegram": company_kinds.get("telegram", ""),
                 "email": company_kinds.get("email", ""),
                 "socials": socials_of(company_kinds),
@@ -1341,6 +1372,15 @@ def export_rows(query: str = "", limit: int = 500) -> list[dict]:
 
         for person in card["people"]:
             kinds = kind_map(person["channels"])
+            # Телефон обязателен. Если у человека своего номера нет, в колонку
+            # встает номер компании: без него строка не годится для звонка,
+            # а именно за звонок клиент и платит. Чей номер, видно в соседней
+            # колонке, поэтому общий номер не выдается за личный.
+            phone = kinds.get("phone", "")
+            phone_owner = "личный" if phone else ""
+            if not phone and company_kinds.get("phone"):
+                phone = company_kinds["phone"]
+                phone_owner = "компании"
             rows.append({
                 **common,
                 "person": person["full_name"],
@@ -1348,7 +1388,8 @@ def export_rows(query: str = "", limit: int = 500) -> list[dict]:
                 "role_class": person["role_class"],
                 "score": person["score"],
                 "verdict": person["verdict"],
-                "phone": kinds.get("phone", ""),
+                "phone": phone,
+                "phone_owner": phone_owner,
                 "telegram": kinds.get("telegram", ""),
                 "email": kinds.get("email", ""),
                 "socials": socials_of(kinds),
@@ -1376,6 +1417,7 @@ EXPORT_COLUMNS = [
     ("score", "Score"),
     ("verdict", "Вердикт"),
     ("phone", "Телефон"),
+    ("phone_owner", "Чей номер"),
     ("telegram", "Telegram"),
     ("email", "Email"),
     ("socials", "Соцсети"),

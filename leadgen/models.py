@@ -133,6 +133,72 @@ class Resolution:
             return None
         return sorted(valid, key=lambda c: CHANNEL_ORDER.get(c.kind, 99))[0]
 
+    # ------------------------------------------------------------------
+    # Телефон
+    # ------------------------------------------------------------------
+    #
+    # Телефон здесь не «еще один канал», а обязательное поле карточки.
+    # Без номера лид не продается: письмо можно не открыть, в мессенджер не
+    # ответить, а звонок требует номера. Поэтому у телефона две ступени и
+    # всегда видно, какая из них сработала:
+    #
+    #   личный   — номер стоит в блоке сотрудника или пришел от провайдера;
+    #   компании — номер опубликован компанией: подвал, шапка, контакты.
+    #
+    # Второй ступенью нельзя закрывать первую молча: позвонив на общий номер,
+    # продавец попадет в reception, и это нормально, если он знает заранее.
+
+    def _phones(self, channels: list[Channel]) -> list[Channel]:
+        found = [
+            c for c in channels
+            if c.kind == "phone" and not c.guessed and (c.is_valid or c.strength >= 1)
+        ]
+        # Сильный номер первым, при равенстве — тот, что короче в записи:
+        # так в карточку попадает нормальный номер, а не строка с добавочным.
+        return sorted(found, key=lambda c: (-c.strength, len(c.value)))
+
+    @property
+    def person_phone(self) -> Optional[Channel]:
+        phones = self._phones(self.channels)
+        return phones[0] if phones else None
+
+    @property
+    def company_phone(self) -> Optional[Channel]:
+        phones = self._phones(self.company_channels)
+        return phones[0] if phones else None
+
+    @property
+    def best_phone(self) -> Optional[Channel]:
+        """Лучший доступный номер: личный, иначе компании."""
+        return self.person_phone or self.company_phone
+
+    @property
+    def phone(self) -> str:
+        channel = self.best_phone
+        return channel.value if channel else ""
+
+    @property
+    def phone_owner(self) -> str:
+        """Чей номер. Пустая строка означает, что телефона нет вообще."""
+        if self.person_phone:
+            return "личный"
+        if self.company_phone:
+            return "компании"
+        return ""
+
+    @property
+    def phone_ready(self) -> bool:
+        return bool(self.phone)
+
+    @property
+    def phone_note(self) -> str:
+        channel = self.best_phone
+        if channel is None:
+            return "телефона нет ни у человека, ни у компании"
+        owner = self.phone_owner
+        source = channel.check_note or channel.source_url
+        return f"номер {owner}: {source}" if source else f"номер {owner}"
+
     def as_row(self) -> dict:
         best = self.best_channel
         return {
@@ -147,6 +213,8 @@ class Resolution:
             "sources_agree": self.sources_agree,
             "best_channel_kind": best.kind if best else "",
             "best_channel": best.value if best else "",
+            "phone": self.phone,
+            "phone_owner": self.phone_owner,
             "company_channel": "; ".join(
                 f"{c.kind}:{c.value}" for c in self.company_channels
             ),
