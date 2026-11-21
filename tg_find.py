@@ -64,6 +64,16 @@ def main() -> int:
         json.dump(found, sys.stdout, ensure_ascii=False)
         return 0
 
+    # Лимит проверяется здесь, рядом с сессией: счетчик лежит на этой машине.
+    # Иначе вызывающая сторона получает пустой список и решает, что людей нет,
+    # хотя поиск даже не начинался.
+    from leadgen import tg_throttle
+
+    allowed, wait = tg_throttle.check("search")
+    if not allowed:
+        json.dump({"__throttled__": [{"wait": wait}]}, sys.stdout, ensure_ascii=False)
+        return 0
+
     items = payload if isinstance(payload, list) else []
     out: dict[str, list[dict]] = {}
     for item in items:

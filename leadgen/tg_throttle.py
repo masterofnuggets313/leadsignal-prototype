@@ -23,7 +23,7 @@ import json
 import logging
 import os
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -39,12 +39,29 @@ LIMITS = {
 }
 
 
+def _today() -> str:
+    """Дата в часовом поясе владельца аккаунта, а не машины.
+
+    Сервер обычно живет в UTC, и тогда «новый день» наступает в 03:00 или
+    позже по Москве. Для человека это выглядит как сломанный счетчик: он ждет
+    сброса в полночь, а поиск продолжает отказывать. Пояс задается
+    `TELEGRAM_THROTTLE_TZ`, по умолчанию Москва.
+    """
+    name = os.environ.get("TELEGRAM_THROTTLE_TZ") or "Europe/Moscow"
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo(name)).date().isoformat()
+    except Exception:  # noqa: BLE001 — нет базы поясов, берем дату машины
+        return date.today().isoformat()
+
+
 def _empty() -> dict:
     # Дата обязательна с самого начала. С пустой датой каждое чтение считало
     # состояние «за прошлый день» и обнуляло счётчики — то есть счётчик,
     # который должен защищать аккаунт, не считал ничего.
     return {
-        "date": date.today().isoformat(),
+        "date": _today(),
         "counts": {},
         "last": {},
         "blocked_until": 0.0,
@@ -57,7 +74,7 @@ def _load() -> dict:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return _empty()
-    today = date.today().isoformat()
+    today = _today()
     if data.get("date") != today:
         # Новый день — счётчики обнуляются, блокировка и история флудов нет:
         # они не про сутки, а про аккаунт.

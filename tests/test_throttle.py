@@ -69,13 +69,26 @@ def main() -> int:
         tg_throttle.LIMITS["search"] = {"per_day": 100, "min_gap": 0}
         data = json.loads(Path(tg_throttle.STATE_PATH).read_text(encoding="utf-8"))
         # Дату вернуть на сегодня: иначе счётчик законно обнулится как «новый день».
-        data["date"] = __import__("datetime").date.today().isoformat()
+        # Берется дата модуля, а не машины: пояс владельца может отличаться от
+        # пояса сервера, и тогда тест проверял бы не то, что делает код.
+        data["date"] = tg_throttle._today()
         data["counts"] = {"search": 60}
         data["last"] = {}
         Path(tg_throttle.STATE_PATH).write_text(json.dumps(data), encoding="utf-8")
         allowed, _ = tg_throttle.check("search")
         # 100 в сутки, но после флуда — 50; 60 уже израсходовано.
         checks.append(("урезанный лимит остановил", not allowed))
+
+        print("\n[пояс владельца]")
+        from datetime import datetime, timezone
+        import os
+
+        os.environ["TELEGRAM_THROTTLE_TZ"] = "UTC"
+        checks.append((
+            "дата берется по поясу из переменной",
+            tg_throttle._today() == datetime.now(timezone.utc).date().isoformat(),
+        ))
+        os.environ.pop("TELEGRAM_THROTTLE_TZ", None)
 
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:

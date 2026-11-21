@@ -391,6 +391,11 @@ def find_many(pairs: list[tuple[str, str, str]], timeout: int = 600) -> dict[str
 
     cmd = remote_command()
     if not cmd:
+        from . import tg_throttle
+
+        allowed, wait = tg_throttle.check("search")
+        if not allowed:
+            return {"__throttled__": [{"wait": wait}]}
         return {name: find_candidates(name, comp, dom) for name, comp, dom in pairs}
 
     payload = json.dumps(

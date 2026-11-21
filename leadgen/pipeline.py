@@ -72,6 +72,8 @@ class Pipeline:
         # Почему не искались личные контакты. Отдельная строка, потому что
         # «нет телефона у ЛПР» и «провайдер не подключён» — разные факты.
         self.contacts_note = ""
+        # Почему не искали в Telegram: лимит аккаунта или отсутствие сессии.
+        self.telegram_note = ""
 
         # Адрес userbot'а на машине, где виден Telegram. hh.ru с зарубежного
         # IP отдаёт 451, Telegram с российского недоступен — поэтому половины
@@ -86,6 +88,9 @@ class Pipeline:
         self.profile_checks = {}
         self.search_note = ""
         self.contacts_note = ""
+        # Почему не искали в Telegram. «Лимит исчерпан» и «никого не нашли» —
+        # разные факты, и в карточке они должны выглядеть по-разному.
+        self.telegram_note = ""
 
         # Сайт идёт первым: из подвала страницы берётся ИНН, а без него
         # ЕГРЮЛ ищет по названию и находит не то юрлицо.
@@ -152,6 +157,8 @@ class Pipeline:
             resolution.reasons.append(self.search_note)
         if self.contacts_note:
             resolution.reasons.append(self.contacts_note)
+        if self.telegram_note:
+            resolution.reasons.append(self.telegram_note)
         return resolution
 
     @staticmethod
@@ -243,6 +250,26 @@ class Pipeline:
         found_map = telegram_userbot.find_many(
             [(p.full_name, company.name, domain) for p in targets]
         )
+
+        # Лимит проверяется на той машине, где живет аккаунт, и приходит
+        # обратно отдельным ключом. Проверять его здесь бессмысленно: счетчик
+        # лежит рядом с сессией Telegram, а не рядом с веб-приложением, и
+        # локальная проверка читала бы чужой файл.
+        throttled = found_map.get("__throttled__") or []
+        if throttled:
+            wait = float((throttled[0] or {}).get("wait") or 0)
+            if wait > 0:
+                self.telegram_note = (
+                    "поиск в Telegram не выполнялся: пауза после ограничения "
+                    f"еще {int(wait // 60) + 1} мин. Это не «не найдено»"
+                )
+            else:
+                self.telegram_note = (
+                    "поиск в Telegram не выполнялся: дневной лимит аккаунта "
+                    "исчерпан до следующих суток. Это не «не найдено»"
+                )
+            log.info("userbot: %s", self.telegram_note)
+            return
 
         for person in targets:
             candidates = found_map.get(person.full_name) or []

@@ -120,6 +120,52 @@ def main() -> int:
     checks.append(("старый генератор по-прежнему отдает варианты",
                    len(legacy) >= 6 and legacy[0] == "ivan.petrov@acme.ru"))
 
+    # 6. Исчерпанный лимит Telegram не выглядит как «никого не нашли».
+    from leadgen import telegram_userbot
+    from leadgen.pipeline import Pipeline
+    from leadgen.models import Company
+
+    cfg = {
+        "limits": {"http_timeout": 5, "team_pages_per_site": 1, "request_delay": 0.0,
+                   "max_candidates_per_company": 5},
+        "sources": {"website": False, "egrul": "off", "userbot": True,
+                    "userbot_remote": "ssh test /bin/true", "profiles": False,
+                    "websearch": False, "social": False, "render": False,
+                    "email_patterns": False, "telegram": False},
+        "verify": {"email_mx": False, "email_smtp": False},
+        "contacts": {"provider": "off", "email_smtp": False},
+        "scoring": {"weights": {"source_agreement": 0.35, "role_match": 0.25,
+                                "channel_validity": 0.25, "recency": 0.15},
+                    "min_sources_for_full_score": 2},
+    }
+    pipe = Pipeline(cfg)
+    person = Person(full_name="Иванов Иван", role="Директор")
+    calls: list = []
+
+    original_find = telegram_userbot.find_many
+    try:
+        # Лимит проверяется на машине с аккаунтом и приходит отдельным ключом.
+        telegram_userbot.find_many = lambda items: (
+            calls.append(items) or {"__throttled__": [{"wait": 0}]}
+        )
+        pipe._enrich_with_userbot([person], Company(name="Acme", site="https://acme.ru"))
+        checks.append(("при исчерпанном лимите каналы не выдумываются",
+                       person.channels == []))
+        checks.append(("причина названа лимитом, а не отсутствием людей",
+                       "лимит" in pipe.telegram_note))
+        checks.append(("в причине прямо сказано, что это не «не найдено»",
+                       "не «не найдено»" in pipe.telegram_note))
+
+        pipe.telegram_note = ""
+        calls.clear()
+        telegram_userbot.find_many = lambda items: calls.append(items) or {}
+        pipe._enrich_with_userbot([person], Company(name="Acme", site="https://acme.ru"))
+        checks.append(("при доступном лимите поиск вызывается", len(calls) == 1))
+        checks.append(("при доступном лимите причина не выставляется",
+                       pipe.telegram_note == ""))
+    finally:
+        telegram_userbot.find_many = original_find
+
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:
         print(f"  {'ok' if ok else 'ФЕЙЛ'}  {name}")
