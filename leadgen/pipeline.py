@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from .models import Channel, Company, Evidence, Person, Resolution
+from .normalize import infer_email_pattern
 from .resolve import build_resolution, merge_people
 from .sources import EgrulSource, WebsiteSource, domain_for, email_candidates, fetch
 from . import providers, social
@@ -122,8 +123,9 @@ class Pipeline:
 
         domain = domain_for(company)
         if self.cfg["sources"].get("email_patterns", True) and domain:
+            pattern = self._email_pattern(domain, people)
             for person in people:
-                person.channels.extend(email_candidates(person, domain))
+                person.channels.extend(email_candidates(person, domain, pattern))
 
         want_smtp = self.cfg["verify"].get("email_smtp", False)
         for person in people:
@@ -467,6 +469,21 @@ class Pipeline:
         if social.matches_company(kind, handle, company.name, domain_for(company)):
             return ""
         return "не совпадает с названием компании — возможно, партнёр или бренд"
+
+    def _email_pattern(self, domain: str, people: list[Person]) -> dict:
+        """Шаблон адреса домена по адресам, которые компания уже опубликовала.
+
+        Два источника: общие адреса из подвала и страницы контактов, плюс
+        адреса, стоящие рядом с ФИО на странице команды. Оба опубликованы
+        самой компанией, поэтому по ним можно учить шаблон, а не придумывать
+        шесть вариантов на человека.
+        """
+        observed = [item["value"] for item in self.website.company_emails.values()]
+        for person in people:
+            for channel in person.channels:
+                if channel.kind == "email" and channel.source_kind == "website":
+                    observed.append(channel.value)
+        return infer_email_pattern(domain, observed, [p.full_name for p in people])
 
     def _company_channels(self, company: Company) -> list[Channel]:
         """Каналы компании из подвала и страницы контактов.

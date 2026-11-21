@@ -148,5 +148,12 @@ def verify_person_channels(person, want_smtp: bool = False, delay: float = 0.4) 
 
         channel.strength = level
         channel.is_valid = level >= 1
-        channel.check_note = f"паттерн; {note}" if channel.guessed else note
+        # Примечание паттерна (шаблон домена и уверенность) уже стоит в канале.
+        # Перезапись на «паттерн» теряла бы эту информацию, а она и есть
+        # единственное, что отличает уверенную догадку от случайной.
+        if channel.guessed:
+            prefix = channel.check_note or "паттерн"
+            channel.check_note = f"{prefix}; {note}"
+        else:
+            channel.check_note = note
         time.sleep(delay)

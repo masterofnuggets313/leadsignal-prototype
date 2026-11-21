@@ -45,8 +45,9 @@ def normalize_person_name(raw: str) -> str:
 
 _PATRONYMIC = re.compile(r"(ович|евич|ьич|овна|евна|ична|инична)$", re.IGNORECASE)
 _SURNAME_ENDINGS = (
-    "ов", "ев", "ёв", "ин", "ын", "ский", "цкий", "ой", "ая",
-    "ко", "ук", "юк", "енко", "ян", "дзе", "швили",
+    "ов", "ев", "ёв", "ова", "ева", "ёва", "ин", "ина", "ын", "ына",
+    "ский", "цкий", "ская", "цкая", "ой", "ая",
+    "ко", "ук", "юк", "енко", "ян", "дзе", "швили", "ых", "их",
 )
 
 
@@ -68,6 +69,22 @@ def split_fio(full_name: str) -> tuple[str, str, str]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2:
         first, second = parts
+        # «Олег Александрович»: на странице команды фамилию часто не пишут.
+        # Из имени и отчества адрес собрать нельзя, и любая догадка будет
+        # неверной по построению, поэтому фамилия возвращается пустой.
+        if _PATRONYMIC.search(second) and not _PATRONYMIC.search(first):
+            return first, "", second
+        # Словарь имен точнее окончаний. «Петрова Нина» и «Нина Петрова»
+        # оканчиваются на фамильный суффикс в обоих случаях, и по суффиксу их
+        # не различить, а по имени в словаре различить можно. Ошибка здесь
+        # стоила дорого: для женщин адрес собирался задом наперед, то есть
+        # уверенная догадка была неверной по построению.
+        first_name = first.lower() in _FIRST_NAMES
+        second_name = second.lower() in _FIRST_NAMES
+        if second_name and not first_name:
+            return second, first, ""
+        if first_name and not second_name:
+            return first, second, ""
         if _looks_like_surname(second) and not _looks_like_surname(first):
             return first, second, ""
         if _looks_like_surname(first) and not _looks_like_surname(second):
@@ -105,6 +122,89 @@ def email_patterns(full_name: str, domain: str) -> list[str]:
         if addr not in seen:
             seen.append(addr)
     return seen
+
+
+# Шаблоны адреса, от самого частого к редкому. Ключ уходит в карточку и в
+# примечание, поэтому он короткий и без пробелов.
+EMAIL_TEMPLATES = {
+    "first.last": lambda f, l: f"{f}.{l}",
+    "firstlast": lambda f, l: f"{f}{l}",
+    "flast": lambda f, l: f"{f[0]}{l}",
+    "first_last": lambda f, l: f"{f}_{l}",
+    "last": lambda f, l: l,
+    "last.first": lambda f, l: f"{l}.{f}",
+    "f.last": lambda f, l: f"{f[0]}.{l}",
+}
+
+
+def match_email_template(local: str, full_name: str) -> str:
+    """Какой шаблон объясняет этот адрес для этого человека. Пусто — никакой."""
+    first, last, _middle = split_fio(full_name)
+    f, l = _slug(first), _slug(last)
+    if not f or not l:
+        return ""
+    probe = (local or "").strip().lower()
+    for name, build in EMAIL_TEMPLATES.items():
+        if build(f, l) == probe:
+            return name
+    return ""
+
+
+def infer_email_pattern(
+    domain: str, emails: list[str] | None, names: list[str] | None
+) -> dict:
+    """Учит шаблон адреса по адресам, которые уже опубликованы на этом домене.
+
+    Смысл в том, чтобы не придумывать шесть вариантов на человека, а найти
+    один настоящий шаблон компании. Если ни один опубликованный адрес не
+    объясняется именем сотрудника, шаблон считается невыведенным: продукт
+    обязан сказать это прямо, а не выдать догадку за факт.
+    """
+    domain = (domain or "").lower().lstrip("@")
+    votes: dict[str, int] = {}
+    checked = 0
+    for address in emails or []:
+        address = (address or "").strip().lower()
+        if "@" not in address:
+            continue
+        local, host = address.split("@", 1)
+        if host != domain:
+            continue
+        checked += 1
+        for name in names or []:
+            template = match_email_template(local, name)
+            if template:
+                votes[template] = votes.get(template, 0) + 1
+                break
+    if not votes:
+        return {
+            "template": "first.last",
+            "confidence": 0.25,
+            "votes": 0,
+            "checked": checked,
+            "known": False,
+        }
+    template, count = max(votes.items(), key=lambda item: item[1])
+    return {
+        "template": template,
+        "confidence": round(min(0.95, 0.4 + 0.2 * count), 2),
+        "votes": count,
+        "checked": checked,
+        "known": True,
+    }
+
+
+def email_candidate(full_name: str, domain: str, pattern: dict | None = None) -> str:
+    """Один адрес по выученному шаблону. Пустая строка — собрать нечего."""
+    if not domain:
+        return ""
+    first, last, _middle = split_fio(full_name)
+    f, l = _slug(first), _slug(last)
+    if not f or not l:
+        return ""
+    template = (pattern or {}).get("template") or "first.last"
+    build = EMAIL_TEMPLATES.get(template) or EMAIL_TEMPLATES["first.last"]
+    return f"{build(f, l)}@{domain}"
 
 
 def domain_from_url(url: str) -> str:

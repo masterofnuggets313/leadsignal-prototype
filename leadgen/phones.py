@@ -42,7 +42,13 @@ MIN_DIGITS = 10
 
 
 def normalize(raw: str) -> str:
-    """Привести номер к цифрам без плюса. Пустая строка — не мобильный."""
+    """Привести номер к цифрам без плюса. Пустая строка — не мобильный.
+
+    Проверка правдоподобия здесь та же, что в `normalize_any`, иначе через эту
+    функцию проходили заглушки из шаблонов сайта. На живой сборке так попал
+    номер 7 999 000-00-00: он начинается с мобильного префикса, но такого
+    номера не существует, и клиент звонил в пустоту.
+    """
     digits = re.sub(r"\D", "", raw or "")
     if len(digits) == 11 and digits[0] in "78":
         num = "7" + digits[1:]
@@ -51,6 +57,8 @@ def normalize(raw: str) -> str:
     elif len(digits) == 12 and digits.startswith("375"):
         num = digits
     else:
+        return ""
+    if digits[-7:] == "0000000":
         return ""
     return num if num.startswith(_MOBILE_PREFIXES) else ""
 

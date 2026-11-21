@@ -23,7 +23,7 @@ from .providers import build_provider
 from .normalize import (
     clean_spaces,
     domain_from_url,
-    email_patterns,
+    email_candidate,
     find_name_candidates,
     translit,
 )
@@ -831,10 +831,39 @@ class EgrulSource:
         return people
 
 
-def email_candidates(person: Person, domain: str) -> list[Channel]:
-    """Гипотезы корпоративной почты. Помечаются guessed=True — это не факт, а догадка."""
+def email_candidates(
+    person: Person, domain: str, pattern: dict | None = None
+) -> list[Channel]:
+    """Один лучший адрес вместо шести догадок.
+
+    Шесть вариантов на человека — это не выбор, а спам: клиент не знает,
+    какой из них настоящий, и отправляет письмо в шесть ящиков сразу. Поэтому
+    адрес один, а неопределенность показывается уверенностью и примечанием,
+    а не количеством строк в выгрузке.
+
+    Шаблон приходит снаружи: он выучен по адресам, которые компания уже
+    опубликовала (`infer_email_pattern`). Если шаблон не выведен, берется
+    самый частый вариант с низкой уверенностью, и это написано в карточке.
+    """
     if not domain:
         return []
+    address = email_candidate(person.full_name, domain, pattern)
+    if not address:
+        return []
+
+    info = pattern or {}
+    if info.get("known"):
+        note = (
+            f"шаблон домена {info.get('template')}, подтвержден "
+            f"{info.get('votes', 0)} адресами из {info.get('checked', 0)}; "
+            f"уверенность {float(info.get('confidence', 0)):.2f}"
+        )
+    else:
+        note = (
+            "шаблон домена не выведен, взят самый частый вариант; "
+            f"уверенность {float(info.get('confidence', 0.25)):.2f}"
+        )
+
     return [
         Channel(
             "email",
@@ -842,10 +871,9 @@ def email_candidates(person: Person, domain: str) -> list[Channel]:
             "email_pattern",
             f"pattern:{domain}",
             is_valid=False,
-            check_note="паттерн, требует проверки MX/SMTP",
+            check_note=note,
             guessed=True,
         )
-        for address in email_patterns(person.full_name, domain)
     ]
 
 
