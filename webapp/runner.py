@@ -135,27 +135,7 @@ def collect(
                 return
             progress(run_id, f"Список компаний: {len(pairs)}. Резолв…")
             picked = pairs[:limit]
-        else:
-            progress(run_id, "Ищу вакансии на hh.ru…")
-            signals = hiring_signals(query, area=AREAS.get(area, AREA_MOSCOW), pages=pages)
-            if not signals:
-                finish_run(run_id, "error", "hh ничего не вернул по этому запросу")
-                return
-
-            progress(run_id, f"Найдено компаний: {len(signals)}. Считаю общий найм…")
-            signals = enrich_with_totals(signals, top_n=depth)
-
-            floor = STRENGTH_RANK.get(min_strength, 5)
-            picked = [(s, None) for s in signals if STRENGTH_RANK.get(s.strength, 0) >= floor][:limit]
-            if not picked:
-                finish_run(
-                    run_id,
-                    "error",
-                    f"ни одна компания не дотянула до сигнала «{min_strength}»",
-                )
-                return
-
-        if source == "tenders":
+        elif source == "tenders":
             # Закупки ЕИС. Сбор идет отдельной командой на машине с доступом к
             # порталу: с датацентрового адреса он не отвечает даже на TCP.
             # Здесь только чтение готового файла и сборка карточек.
@@ -202,6 +182,26 @@ def collect(
                 f"закупки: {len(signals)} заказчиков, извещений в файле: {len(notices)}",
             )
             return
+
+        else:
+            progress(run_id, "Ищу вакансии на hh.ru…")
+            signals = hiring_signals(query, area=AREAS.get(area, AREA_MOSCOW), pages=pages)
+            if not signals:
+                finish_run(run_id, "error", "hh ничего не вернул по этому запросу")
+                return
+
+            progress(run_id, f"Найдено компаний: {len(signals)}. Считаю общий найм…")
+            signals = enrich_with_totals(signals, top_n=depth)
+
+            floor = STRENGTH_RANK.get(min_strength, 5)
+            picked = [(s, None) for s in signals if STRENGTH_RANK.get(s.strength, 0) >= floor][:limit]
+            if not picked:
+                finish_run(
+                    run_id,
+                    "error",
+                    f"ни одна компания не дотянула до сигнала «{min_strength}»",
+                )
+                return
 
         pipeline = Pipeline(cfg)
 
