@@ -47,6 +47,7 @@ import requests
 
 from .models import Channel, Evidence, Person
 from .phones import extract_any, normalize_any
+from .regions import city_of, resolve_region
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +90,10 @@ class Notice:
     # Ниша, по которой извещение нашлось. Нужна для отбора в интерфейсе:
     # человек ищет «медицинское оборудование», а не «все закупки подряд».
     niche: str = ""
+    # Регион и город разбираются из адреса. Без них фильтр по территории
+    # не может работать, и выдача «Москва» начинается с Дагестана.
+    region: str = ""
+    city: str = ""
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -102,6 +107,19 @@ class Notice:
     def title(self) -> str:
         """Короткая подпись для отчёта и лога."""
         return f"{self.reg_number} · {self.customer or 'заказчик не указан'}"
+
+
+def fill_geo(notice: Notice) -> Notice:
+    """Достроить регион и город, если их нет.
+
+    Нужно для файлов, собранных до появления этих полей: пересобирать закупки
+    ради двух колонок не стоит, адрес в них уже лежит.
+    """
+    if not notice.region:
+        notice.region = resolve_region(notice.address, notice.customer_inn)
+    if not notice.city:
+        notice.city = city_of(notice.address)
+    return notice
 
 
 # --------------------------------------------------------------------------
@@ -266,6 +284,7 @@ def parse_notice(html: str, reg_number: str = "", law: str = "44") -> Notice:
     notice.address = _value(lines, ["Место нахождения", "Почтовый адрес"])
     notice.customer_inn = _inn(lines)
     notice.url = notice_url(notice.reg_number, notice.law)
+    fill_geo(notice)
     return notice
 
 
@@ -431,7 +450,7 @@ def load(path: str | Path) -> list[Notice]:
         if not isinstance(row, dict) or not row.get("reg_number"):
             continue
         known = {f for f in Notice.__dataclass_fields__}
-        out.append(Notice(**{k: v for k, v in row.items() if k in known}))
+        out.append(fill_geo(Notice(**{k: v for k, v in row.items() if k in known})))
     return out
 
 
@@ -596,6 +615,7 @@ class TenderSignal:
     site: str = ""
     inn: str = ""
     segment: str = ""
+    address: str = ""
     notice: Notice | None = None
 
 
@@ -605,12 +625,15 @@ def to_signals(notices: list[Notice]) -> list[TenderSignal]:
     for notice in notices:
         out.append(TenderSignal(
             company=notice.customer or notice.placement_org or notice.reg_number,
-            area="",
+            # Город, а если его нет, регион. Это поле потом становится городом
+            # компании в базе, и по нему работает фильтр по территории.
+            area=notice.city or notice.region,
             roles=[],
             strength="tender",
             sample_vacancy_url=notice.url,
             inn=notice.customer_inn,
             segment=notice.subject[:120],
+            address=notice.address,
             notice=notice,
         ))
     return out
@@ -681,6 +704,9 @@ def card_index(notices: list[Notice]) -> dict[str, dict]:
             "procedure": notice.procedure,
             "url": notice.url,
             "niche": notice.niche,
+            "region": notice.region,
+            "city": notice.city,
+            "address": notice.address,
             "email": notice.email,
             "phone": notice.phone,
             "contact_person": notice.contact_person,

@@ -38,8 +38,10 @@ const state = {
   // Ручные решения по каналам: ключ "тип|значение" → "yes" | "no".
   verdicts: {},
   // Что показывать. Клиент приходит не за «всеми строками», а за ответом
-  // «с кого начинать», поэтому фильтр по потенциалу — главный.
-  filters: { tier: "all", kind: "all", confirmed: false, multi: false },
+  // «с кого начинать», поэтому фильтр по потенциалу — главный. Регион и
+  // текстовый поиск добавлены потому, что база закупок собирается по всей
+  // стране, и обзвон всегда идет по территориям, а не целиком.
+  filters: { tier: "all", kind: "all", confirmed: false, multi: false, region: "all", text: "" },
   // Строка поиска подставляется один раз, по загруженному прогону.
   querySynced: false,
   // Прогон по закупкам: считается по-другому и подписывается иначе.
@@ -362,6 +364,10 @@ async function loadLeads(runId) {
   }
   if (tender !== state.isTender) {
     state.isTender = tender;
+    // Форма сбора должна показывать то, что реально открыто на экране. Иначе
+    // вверху стоит «Москва», а в таблице заказчики из 43 регионов, и это
+    // выглядит как сломанный фильтр.
+    applySourceToForm(tender);
     if (state.lastRun) renderRun(state.lastRun, state.lastStats);
     if (tender) {
       const box = $("precision");
@@ -513,13 +519,45 @@ function hasKind(lead, kind) {
   return false;
 }
 
+function regionOf(lead) {
+  if (lead.notice && lead.notice.region) return lead.notice.region;
+  return "";
+}
+
+function cityOf(lead) {
+  if (lead.notice && lead.notice.city) return lead.notice.city;
+  return "";
+}
+
+// Поиск по строке таблицы: компания, ФИО, должность, ниша, город, регион, ИНН.
+// Клиент ищет «клининг Казань» и ждет ответа, а не пустой экран.
+function matchesText(lead, needle) {
+  if (!needle) return true;
+  const parts = [
+    lead.name,
+    lead.person,
+    lead.role,
+    lead.inn,
+    lead.legal_name,
+    regionOf(lead),
+    cityOf(lead),
+    lead.notice ? lead.notice.niche : "",
+    lead.notice ? lead.notice.subject : "",
+    lead.notice ? lead.notice.customer_inn : "",
+  ];
+  return parts.filter(Boolean).join(" ").toLowerCase().includes(needle);
+}
+
 function visibleLeads() {
   const f = state.filters;
+  const needle = (f.text || "").trim().toLowerCase();
   const rows = state.leads.filter((lead) => {
     if (f.tier !== "all" && tierOf(lead) !== f.tier) return false;
     if (f.confirmed && !countersOf(lead).personal_verified) return false;
     if (f.multi && (countersOf(lead).channel_kinds || 0) < 2) return false;
     if (f.kind !== "all" && !hasKind(lead, f.kind)) return false;
+    if (f.region !== "all" && regionOf(lead) !== f.region) return false;
+    if (!matchesText(lead, needle)) return false;
     return true;
   });
   // Сортировка по температуре, внутри — по приоритету. Это и есть
@@ -541,6 +579,24 @@ function renderFilters() {
     box.classList.add("hidden");
     return;
   }
+  // Полосу перестраиваем только при смене набора строк. Иначе ввод в поле
+  // поиска пересоздавал его на каждой букве, и курсор терялся.
+  const key = `${(state.run && state.run.id) || state.runId}|${state.leads.length}`;
+  if (state.filtersKey === key && box.querySelector("#fTotal")) {
+    // Кнопки перерисовывать не надо, а подсветку активного выбора надо:
+    // без этого клик по «Горячие» не виден до перезагрузки страницы.
+    for (const button of box.querySelectorAll("[data-tier]")) {
+      button.classList.toggle("active", state.filters.tier === button.dataset.tier);
+    }
+    for (const button of box.querySelectorAll("[data-kind]")) {
+      button.classList.toggle("active", state.filters.kind === button.dataset.kind);
+    }
+    for (const button of box.querySelectorAll("[data-toggle]")) {
+      button.classList.toggle("active", Boolean(state.filters[button.dataset.toggle]));
+    }
+    return;
+  }
+  state.filtersKey = key;
   const counts = { all: state.leads.length, hot: 0, warm: 0, cold: 0, empty: 0 };
   for (const lead of state.leads) counts[tierOf(lead)] += 1;
 
@@ -558,6 +614,25 @@ function renderFilters() {
     <button class="f-btn toggle ${state.filters[key] ? "active" : ""}"
             data-toggle="${key}" title="${escapeHtml(title)}">${label}</button>`;
 
+  // Регионы берем из самих строк: в закупках регион разобран из адреса
+  // заказчика, и показывать список субъектов, которых в базе нет, незачем.
+  const regions = [...new Set(state.leads.map(regionOf).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b, "ru")
+  );
+  const regionSelect = regions.length
+    ? `<select id="fRegion" class="f-select" title="Регион заказчика из адреса в извещении">
+         <option value="all">Все регионы</option>
+         ${regions
+           .map(
+             (r) =>
+               `<option value="${escapeHtml(r)}" ${
+                 state.filters.region === r ? "selected" : ""
+               }>${escapeHtml(r)}</option>`
+           )
+           .join("")}
+       </select>`
+    : "";
+
   box.innerHTML = `
     <div class="f-group">
       ${tierButton("all", "Все")}
@@ -574,12 +649,33 @@ function renderFilters() {
     </div>
     <div class="f-sep"></div>
     <div class="f-group">
+      <input type="search" id="fText" class="f-search" value="${escapeHtml(state.filters.text)}"
+             placeholder="Компания, ФИО, ниша, город" autocomplete="off">
+      ${regionSelect}
+    </div>
+    <div class="f-sep"></div>
+    <div class="f-group">
       ${toggle("confirmed", "Только подтверждённые", "Скрыть строки без подтверждённого личного канала")}
       ${toggle("multi", "Несколько каналов", "Только те, до кого больше одного способа добраться")}
     </div>
     <div class="f-total" id="fTotal"></div>`;
 
   box.classList.remove("hidden");
+
+  const textInput = $("fText");
+  if (textInput) {
+    textInput.addEventListener("input", () => {
+      state.filters.text = textInput.value;
+      renderTable();
+    });
+  }
+  const regionBox = $("fRegion");
+  if (regionBox) {
+    regionBox.addEventListener("change", () => {
+      state.filters.region = regionBox.value;
+      renderTable();
+    });
+  }
 
   for (const button of box.querySelectorAll("[data-tier]")) {
     button.addEventListener("click", () => {
@@ -683,7 +779,11 @@ function renderTable() {
           }</div>
           <div class="co-domain">${escapeHtml(
             strength === "tender" && lead.notice
-              ? [lead.notice.niche, lead.notice.customer_inn ? `ИНН ${lead.notice.customer_inn}` : ""]
+              ? [
+                  lead.notice.niche,
+                  lead.notice.city || lead.notice.region,
+                  lead.notice.customer_inn ? `ИНН ${lead.notice.customer_inn}` : "",
+                ]
                   .filter(Boolean)
                   .join(" · ") || "заказчик ЕИС"
               : lead.domain || "домен не найден"
@@ -1063,6 +1163,8 @@ async function openLead(companyId) {
           <dt>Источник</dt><dd>извещение ЕИС, ${law}</dd>
           <dt>Номер</dt><dd>${escapeHtml(notice.reg_number)}</dd>
           <dt>Ниша сбора</dt><dd>${escapeHtml(notice.niche || "—")}</dd>
+          <dt>Регион</dt><dd>${escapeHtml(notice.region || "не разобран")}</dd>
+          <dt>Город</dt><dd>${escapeHtml(notice.city || "—")}</dd>
           <dt>ИНН заказчика</dt><dd>${escapeHtml(notice.customer_inn || "в извещении не указан")}</dd>
           <dt>Предмет</dt><dd>${escapeHtml(notice.subject || "—")}</dd>
           <dt>Цена закупки</dt><dd>${moneyText(notice.price)}</dd>
@@ -1303,6 +1405,35 @@ function escapeHtml(value) {
 }
 
 $("searchForm").addEventListener("submit", startRun);
+
+// Для закупок выбор территории значит другое: не «где искать вакансии», а
+// «откуда заказчики». Поэтому при переключении источника подписи меняются,
+// иначе человек выбирает Москву, а получает Дагестан и не понимает почему.
+function applySourceToForm(tender) {
+  const area = $("area");
+  if (!area) return;
+  const source = $("source");
+  if (source && tender && source.value !== "tenders") source.value = "tenders";
+  const msk = area.querySelector('option[value="msk"]');
+  const ru = area.querySelector('option[value="ru"]');
+  if (tender) {
+    if (msk) msk.textContent = "Москва и область";
+    if (ru) ru.textContent = "Все регионы";
+    area.value = "ru";
+    if ($("pages")) $("pages").disabled = true;
+  } else {
+    if (msk) msk.textContent = "Москва";
+    if (ru) ru.textContent = "Россия";
+    area.value = "msk";
+    if ($("pages")) $("pages").disabled = false;
+  }
+}
+
+if ($("source")) {
+  const syncArea = () => applySourceToForm($("source").value === "tenders");
+  $("source").addEventListener("change", syncArea);
+  syncArea();
+}
 if ($("baseBtn")) {
   // «Из базы» — не отправка формы, а отдельный режим: показать накопленное,
   // ничего не опрашивая. Поэтому event передаём вручную.

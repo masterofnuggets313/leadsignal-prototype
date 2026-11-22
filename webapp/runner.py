@@ -169,6 +169,25 @@ def collect(
                     return
                 notices = picked_notices
             unique = tenders.unique_customers(notices)
+            # Регион сбора. Раньше выбор «Москва» применялся только к поиску
+            # вакансий, а закупки шли всей страной, и первая строка выдачи
+            # оказывалась из Дагестана при выбранной Москве. Молча подменять
+            # Москву всей страной нельзя: тогда фильтр опять врёт.
+            if area == "msk":
+                in_area = [
+                    n for n in unique
+                    if (n.region or "").startswith(("Москва", "Московская"))
+                ]
+                if not in_area:
+                    regions = sorted({n.region for n in unique if n.region})
+                    finish_run(
+                        run_id,
+                        "error",
+                        "в собранных закупках нет заказчиков из Москвы и области. "
+                        f"Регионы в файле: {', '.join(regions[:8])}",
+                    )
+                    return
+                unique = in_area
             signals = tenders.to_signals(unique)[:limit]
             progress(
                 run_id,

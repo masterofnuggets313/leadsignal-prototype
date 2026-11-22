@@ -304,7 +304,9 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 signal.employer_id,
                 (profile.site_url if profile else ""),
                 signal.sample_vacancy_url,
-                (profile.address if profile else ""),
+                # У закупок профиля работодателя нет, но адрес заказчика есть в
+                # извещении. Без него у компании не было ни региона, ни города.
+                (profile.address if profile else getattr(signal, "address", "")),
                 1 if (profile and profile.accredited_it) else 0,
                 roles,
                 1 if profile else 0,
