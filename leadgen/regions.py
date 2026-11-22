@@ -349,3 +349,28 @@ def region_from_inn(inn: str) -> str:
 def resolve_region(address: str, inn: str = "") -> str:
     """Регион: сначала адрес, потом ИНН. Адрес точнее, ИНН есть чаще."""
     return region_of(address) or region_from_inn(inn)
+
+
+def code_of(region_name: str) -> str:
+    """Двузначный код региона по его названию.
+
+    Нужен там, где внешний источник принимает код, а человек выбирает название:
+    реестр МСП отдает `regioncode`, а в форме стоит «Свердловская область».
+    Сравнение нестрогое: «Свердловская область» и «Свердловская обл.» дают одно
+    и то же, иначе фильтр молча не сработает.
+    """
+    wanted = (region_name or "").strip().lower().replace("ё", "е")
+    if not wanted:
+        return ""
+    # Точное совпадение названия.
+    for code, name in INN_REGIONS.items():
+        if name.lower().replace("ё", "е") == wanted:
+            return code
+    # Совпадение по первым словам: «Свердловская» достаточно, чтобы узнать код.
+    first = wanted.split()[0] if wanted.split() else ""
+    if len(first) >= 5:
+        for code, name in INN_REGIONS.items():
+            low = name.lower().replace("ё", "е")
+            if low.startswith(first) or first in low:
+                return code
+    return ""

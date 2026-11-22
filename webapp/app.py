@@ -27,7 +27,9 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 import store  # noqa: E402
 import runner  # noqa: E402
+from leadgen import icp as icp_mod  # noqa: E402
 from leadgen import tenders as tenders_mod  # noqa: E402
+from leadgen.orchestrator import available_sources, build_plan  # noqa: E402
 from leadgen.pipeline import load_config  # noqa: E402
 
 app = FastAPI(title="Лидогенератор — прототип", docs_url="/api/docs")
@@ -73,7 +75,9 @@ class RunRequest(BaseModel):
     # Откуда брать компании. Пусто — как в конфиге. Явный выбор нужен, чтобы
     # закупки не подмешивались в обычный поиск: раньше режим задавался только
     # строкой в config.yaml, и человек видел в выдаче не то, что искал.
-    source: str = Field(default="", pattern="^(|hh|list|tenders|base)$")
+    # web это поиск компаний в вебе по нише и территории: единственный
+    # источник, который находит пул, а не разбирает готовый список.
+    source: str = Field(default="", pattern="^(|hh|list|tenders|base|web|msp)$")
     # Территория отдельно от area: area это грубый выбор hh (Москва или вся
     # Россия), а регион и город это то, что человек видит в форме. Для закупок
     # они отбирают заказчиков по адресу из извещения.
@@ -150,6 +154,54 @@ def geo() -> dict:
         "regions": sorted(regions),
         "cities": {region: sorted(names) for region, names in sorted(cities.items())},
     }
+
+
+class IcpRequest(BaseModel):
+    """Описание продукта для разбора в портрет клиента."""
+
+    text: str = Field(default="", max_length=4000)
+    product: str = Field(default="", max_length=200)
+
+
+@app.post("/api/icp")
+def icp_view(payload: IcpRequest) -> dict:
+    """Разобрать описание продукта в портрет клиента.
+
+    Возвращает отрасли, роли, боли, поводы, стоп-признаки и готовые запросы для
+    поиска. Человек это читает и правит: портрет, который нельзя поправить,
+    через день становится неправдой, а выглядит как настройка.
+    """
+    portrait = icp_mod.from_description(payload.text, payload.product)
+    view = portrait.as_view()
+    view["queries"] = portrait.search_queries()
+    return view
+
+
+@app.get("/api/plan")
+def plan_view(query: str = "", region: str = "", city: str = "", source: str = "") -> dict:
+    """Что доступно для поиска и в каком порядке пойдет прогон.
+
+    Форма спрашивает это до нажатия кнопки: недоступный источник должен быть
+    серым с причиной, а не исчезать из списка. Иначе человек выбирает «Закупки
+    ЕИС», получает отказ и не понимает, что файл извещений не собран.
+    """
+    cfg = load_config()
+    base_count = store.count_base_companies()
+    plan = build_plan(
+        cfg,
+        query=query,
+        region=region,
+        city=city,
+        chosen=source,
+        base=ROOT,
+        base_ready=base_count > 0,
+        base_count=base_count,
+    )
+    view = plan.as_view()
+    view["available"] = available_sources(
+        cfg, base=ROOT, base_ready=base_count > 0, base_count=base_count
+    )
+    return view
 
 
 @app.post("/api/runs")

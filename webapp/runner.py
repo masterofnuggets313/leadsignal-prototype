@@ -27,6 +27,10 @@ from leadgen.hh import (  # noqa: E402
 from leadgen.browser import close as close_browser  # noqa: E402
 from leadgen import tenders  # noqa: E402
 from leadgen.companies import load_list  # noqa: E402
+from leadgen import discovery  # noqa: E402
+from leadgen import rmsp  # noqa: E402
+from leadgen.regions import code_of as region_code_of  # noqa: E402
+from leadgen.orchestrator import build_plan  # noqa: E402
 from leadgen.verdicts import apply_to_resolution  # noqa: E402
 from leadgen.pipeline import Pipeline, load_config  # noqa: E402
 from leadgen.models import Company  # noqa: E402
@@ -45,6 +49,7 @@ from store import (  # noqa: E402
     apply_verdicts_to_company,
     clone_company,
     connect,
+    count_base_companies,
     create_run,
     find_reusable,
     finish_run,
@@ -101,10 +106,28 @@ def collect(
         reuse_ttl = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
         if mode == "collect":
             reuse_ttl = 0
-        # Откуда берутся компании. Явный выбор из интерфейса сильнее конфига:
-        # иначе закупки и вакансии не различить, и человек получает в выдаче
-        # не то, что просил.
-        source = source or (cfg.get("sources") or {}).get("signals") or "hh"
+        # Откуда берутся компании. Выбор источника это не ветка кода, а план:
+        # он знает, что реально доступно, и называет причину, если нет. Иначе
+        # выбранный «Из базы» на пустой базе и выбранные закупки без файла
+        # выглядели одинаково: прогон падал уже внутри ветки.
+        base_count = count_base_companies()
+        plan = build_plan(
+            cfg,
+            query=query,
+            region=region,
+            city=city,
+            chosen=source,
+            base=BASE,
+            base_ready=base_count > 0,
+            base_count=base_count,
+        )
+        if not plan.steps:
+            finish_run(run_id, "error", plan.error or "нечего опрашивать")
+            return
+        # Пока исполняется первый шаг плана. Список шагов нужен затем, чтобы
+        # добавить второй источник без переписывания веток.
+        source = plan.primary
+        progress(run_id, plan.summary())
 
         # «Показать из базы»: ни hh, ни сайтов, ни Telegram. Ровно тот случай,
         # когда десять клиентов просят одно и то же — все получают один список.
@@ -226,6 +249,79 @@ def collect(
                 f"закупки: {len(signals)} заказчиков, извещений в файле: {len(notices)}",
             )
             return
+
+        elif source == "msp":
+            # Официальный реестр МСП: ИНН, ОГРН, регион, город, ОКВЭД. Сайта и
+            # контактов там нет, но пул компаний настоящий, и дальше по ИНН
+            # работает ЕГРЮЛ. Это единственный проверенный способ найти широкий
+            # пул: публичные поисковики 22.11.2026 выдачу подменяют.
+            niche = (query or "").strip()
+            if not niche:
+                finish_run(
+                    run_id,
+                    "error",
+                    "для поиска в реестре нужна ниша или вид деятельности",
+                )
+                return
+            niche_queries = rmsp.queries_for_niche(niche)
+            progress(
+                run_id,
+                f"Реестр МСП: {len(niche_queries)} формулировок ниши «{niche}»…",
+            )
+            found = rmsp.discover(
+                niche_queries,
+                limit=limit,
+                region_code=region_code_of(region),
+                city=city,
+            )
+            if not found.companies:
+                finish_run(
+                    run_id,
+                    "error",
+                    "; ".join(found.notes) or "в реестре ничего не нашлось",
+                )
+                return
+            progress(
+                run_id,
+                f"Реестр: {len(found.companies)} компаний. Сайты не обхожу, "
+                "контакты ищу по ИНН…",
+            )
+            picked = rmsp.to_pairs(found)
+
+        elif source == "web":
+            # Поиск компаний по нише и территории. Единственный источник,
+            # который находит пул, а не разбирает готовый файл. Домен из
+            # выдачи это кандидат: дальше его ждет обычный пайплайн, и если
+            # сайт не открылся, в карточке будет причина, а не пустая строка.
+            base_query = (query or "").strip()
+            if not base_query:
+                finish_run(
+                    run_id,
+                    "error",
+                    "для поиска компаний нужен запрос: ниша, отрасль или описание продукта",
+                )
+                return
+            where = city or region
+            search_query = f"{base_query} {where}".strip()
+            progress(run_id, f"Ищу компании в вебе: {search_query}")
+            result = discovery.discover(
+                [search_query],
+                limit=limit,
+                per_query=max(8, limit),
+            )
+            if not result.candidates:
+                finish_run(
+                    run_id,
+                    "error",
+                    "; ".join(result.notes) or "поиск не дал ни одной компании",
+                )
+                return
+            progress(
+                run_id,
+                f"Найдено сайтов: {len(result.candidates)}, отсеяно ссылок: "
+                f"{len(result.rejected)}. Обхожу сайты…",
+            )
+            picked = discovery.to_pairs(result)
 
         else:
             progress(run_id, "Ищу вакансии на hh.ru…")

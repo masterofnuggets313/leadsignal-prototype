@@ -235,11 +235,23 @@ def main() -> int:
     # Этот дефект уже случался: ветка закупок стояла отдельным `if` после
     # цепочки `if/else`, поэтому при signals: tenders сначала успевал
     # отработать поиск вакансий на hh, и прогон тратил настоящий запрос впустую.
+    #
+    # Теперь выбор источника это план, а не цепочка условий. Проверяем
+    # поведение, а не текст: выбранные закупки дают ровно один шаг и не тянут
+    # за собой вакансии.
+    from leadgen.orchestrator import build_plan
+
     runner = (ROOT / "webapp" / "runner.py").read_text(encoding="utf-8")
-    check("прогон: закупки встроены в цепочку условий",
-          'elif source == "tenders":' in runner)
-    check("прогон: закупки проверяются раньше поиска вакансий",
-          runner.index('elif source == "tenders":') < runner.index("hiring_signals("))
+    check("прогон: источник берется из плана, а не из ветки",
+          "plan.primary" in runner)
+    tender_plan = build_plan(
+        {"sources": {"signals": "hh",
+                     "tenders_file": str(ROOT / "data" / "tenders.json")}},
+        chosen="tenders",
+        base=ROOT,
+    )
+    check("прогон: выбранные закупки не тянут поиск вакансий",
+          [step.source for step in tender_plan.steps] == ["tenders"])
 
     # --- выбор источника и ниши в интерфейсе -------------------------------
     #
@@ -259,8 +271,10 @@ def main() -> int:
     except Exception:
         check("запрос: неизвестный источник отклонен", True)
 
+    # Приоритет проверяется на поведении плана: в конфиге вакансии, в запросе
+    # закупки, побеждает запрос.
     check("прогон: источник из интерфейса сильнее конфига",
-          'source or (cfg.get("sources") or {}).get("signals")' in runner)
+          tender_plan.primary == "tenders")
     check("прогон: закупки фильтруются по нише", "n.niche" in runner)
     check("прогон: пустая ниша не роняет прогон", "if wanted:" in runner)
 

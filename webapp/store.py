@@ -1266,6 +1266,22 @@ def contact_status_order(kind: str) -> int:
     return CHANNEL_ORDER.get(kind or "", 99)
 
 
+def count_base_companies() -> int:
+    """Сколько компаний в накопленной базе.
+
+    Нужно плану поиска: без этого числа форма не может честно показать
+    «Из базы» серым, когда база пуста, и человек жмет кнопку в пустоту.
+    Считаются только домены: карточки без сайта и без контактов это следы
+    таймаутов, а не лиды.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT domain) FROM companies"
+            " WHERE domain IS NOT NULL AND TRIM(domain) <> ''"
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> list[dict]:
     """Компании из накопленной базы — по одной строке на домен.
 
