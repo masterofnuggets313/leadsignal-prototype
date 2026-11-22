@@ -131,6 +131,57 @@ body {
   height: 40px;
 }
 .s-row-2 .s-field { flex: 1 1 380px; }
+
+/* Ползунок «Сколько компаний». Высота та же, что у полей рядом, иначе
+   строка разъезжается: у чипов высота 40 px, а у range по умолчанию 16. */
+.s-row-2 .s-count { flex: 0 0 230px; }
+.s-range {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+.s-range input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 4px;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 2px;
+  background: var(--border-2);
+  cursor: pointer;
+}
+.s-range input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: none;
+  cursor: pointer;
+}
+.s-range input[type="range"]::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: none;
+  cursor: pointer;
+}
+.s-range output {
+  flex: none;
+  min-width: 26px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
 .s-go {
   height: 40px;
   padding: 0 26px;

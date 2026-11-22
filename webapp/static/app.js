@@ -473,7 +473,7 @@ function tenderStats(stats) {
     ["Почта и телефон", leads.length ? part(withBoth) : "…"],
     ["Ниш в прогоне", leads.length ? fmt(niches.size) : "…"],
     ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
-    ["ЛПР выше порога", fmt(stats.confirmed_leads)],
+    ["ЛПР с личным каналом", fmt(stats.confirmed_leads)],
   ];
 }
 
@@ -511,7 +511,7 @@ function renderRun(run, stats) {
     // «ЛПР подтверждён», и цифра читалась как результат проверки, хотя за ней
     // стоит только формула. Подтверждает человек, и это видно в «Размечено
     // вручную».
-    ["ЛПР выше порога", fmt(stats.confirmed_leads)],
+    ["ЛПР с личным каналом", fmt(stats.confirmed_leads)],
     ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
     ["Канал ЛПР ≈", fmt(stats.channels_probable)],
     ["Контакты компании", `${fmt(stats.company_tg)}<small> tg · ${fmt(stats.company_mail)} mail · ${fmt(stats.company_social)} соц</small>`],
@@ -1514,6 +1514,46 @@ function escapeHtml(value) {
 }
 
 $("searchForm").addEventListener("submit", startRun);
+
+/* Ползунок «Сколько компаний».
+
+   Раньше объём задавался только списком в блоке «Дополнительно», а он
+   свернут и по умолчанию стоял 200. Человек нажимал «Найти» и ждал сбор на
+   200 компаний, не понимая, почему это 20 минут. Ползунок виден сразу, а
+   список в «Дополнительно» остается зеркалом: он пишет туда же, откуда
+   читает форма. */
+const COUNT_STEPS = [10, 20, 50, 70, 100];
+
+function syncCount(source) {
+  const range = $("countRange");
+  const output = $("countValue");
+  const limit = $("limit");
+  if (!range || !output || !limit) return;
+  if (source === "limit") {
+    // Значение пришло из списка в «Дополнительно»: ставим ползунок на
+    // ближайшую ступень, а если такого числа там нет (200), оставляем
+    // список как есть и честно пишем это в подписи.
+    const index = COUNT_STEPS.indexOf(Number(limit.value));
+    if (index >= 0) {
+      range.value = String(index);
+      output.textContent = String(COUNT_STEPS[index]);
+    } else {
+      output.textContent = limit.value;
+    }
+    return;
+  }
+  const value = COUNT_STEPS[Number(range.value)] || COUNT_STEPS[0];
+  limit.value = String(value);
+  output.textContent = String(value);
+}
+
+const countRange = $("countRange");
+if (countRange) {
+  countRange.addEventListener("input", () => syncCount("range"));
+  const limitSelect = $("limit");
+  if (limitSelect) limitSelect.addEventListener("change", () => syncCount("limit"));
+  syncCount("limit");
+}
 
 // Для закупок выбор территории значит другое: не «где искать вакансии», а
 // «откуда заказчики». Поэтому при смене источника подписи меняются, иначе

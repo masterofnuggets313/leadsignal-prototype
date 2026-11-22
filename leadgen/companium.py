@@ -34,7 +34,8 @@ log = logging.getLogger(__name__)
 BASE = "https://companium.ru"
 CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "cache" / "companium"
 CACHE_TTL = 30 * 24 * 60 * 60
-MIN_INTERVAL = 3.0  # секунд между запросами: сервис отвечает отказом на серию
+MIN_INTERVAL = 3.0  # секунд между запросами без сессии: иначе адрес закроется
+SESSION_INTERVAL = 1.0  # с сессией: 313 карточек подряд прошли без отказа
 BLOCK_PAUSE = 90.0  # сколько ждать после отказа, прежде чем вернуться
 
 # Свои и партнёрские домены в блоке «Веб-сайт» это не сайт компании:
@@ -216,6 +217,17 @@ def write_cache(card: Card) -> None:
         log.warning("companium cache %s: %s", card.inn, exc)
 
 
+def _min_interval() -> float:
+    """Пауза между запросами. С сессией она короче.
+
+    Без сессии сервис закрывает адрес капчей после десятка запросов, поэтому
+    держим 3 секунды. После ручного входа 313 карточек подряд прошли без
+    единого отказа, и держать паузу стало незачем: прогон на 200 компаний
+    ждал лишних 10 минут.
+    """
+    return SESSION_INTERVAL if SESSION_FILE.exists() else MIN_INTERVAL
+
+
 def _throttle() -> None:
     """Держим паузу между запросами, в том числе из разных потоков.
 
@@ -224,7 +236,7 @@ def _throttle() -> None:
     """
     with _lock:
         now = time.time()
-        wait = MIN_INTERVAL - (now - _last_call[0])
+        wait = _min_interval() - (now - _last_call[0])
         if _blocked_until[0] > now:
             wait = max(wait, _blocked_until[0] - now)
         if wait > 0:

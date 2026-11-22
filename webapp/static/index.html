@@ -85,6 +85,14 @@
           </label>
         </div>
       </div>
+      <div class="s-field s-count">
+        <span class="s-label">Сколько компаний</span>
+        <div class="s-range">
+          <input type="range" id="countRange" min="0" max="4" step="1" value="2"
+                 aria-label="Сколько компаний собрать">
+          <output id="countValue" for="countRange">50</output>
+        </div>
+      </div>
     </div>
 
     <details class="s-adv" id="icpBox">
@@ -130,12 +138,13 @@
           <option value="warm" selected>от warm</option>
           <option value="weak">от weak</option>
         </select>
-        <select id="limit">
-          <option value="5">5 компаний</option>
+        <select id="limit" title="То же, что ползунок «Сколько компаний» в строке поиска">
           <option value="10">10 компаний</option>
           <option value="20">20 компаний</option>
+          <option value="50" selected>50 компаний</option>
+          <option value="70">70 компаний</option>
           <option value="100">100 компаний</option>
-          <option value="200" selected>200 компаний</option>
+          <option value="200">200 компаний</option>
         </select>
         <button type="button" id="baseBtn" class="ghost"
                 title="Показать то, что уже есть в базе по этому запросу. Внешние API не вызываются.">Из базы</button>

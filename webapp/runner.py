@@ -422,7 +422,10 @@ def collect(
                 run_id,
                 f"[{index}/{len(picked)}] {signal.company}: профиль и резолв…",
             )
-            if profile is None:
+            if profile is None and getattr(signal, "employer_id", ""):
+                # Только если профиль вообще может быть: у компании из реестра
+                # ФНС нет employer_id, и запрос уходил на пустой адрес hh,
+                # тратя по несколько секунд на каждую из сотни компаний.
                 profile = employer_profile(signal.employer_id)
 
             if not profile or not profile.domain:
