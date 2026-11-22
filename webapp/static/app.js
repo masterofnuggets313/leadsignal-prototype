@@ -13,6 +13,10 @@ const STRENGTH_LABEL = {
   list: "список",
   // Заказчик из извещения ЕИС: сигнал не найм, а бюджет и названное ЛПР.
   tender: "закупка",
+  // Компания из реестра ФНС или МСП: сигнала найма нет, компания взята по
+  // виду деятельности и региону. Без этой строки в колонке стояло сырое
+  // «registry», и человек не понимал, откуда взялась строка.
+  registry: "реестр",
   "?": "?",
 };
 
@@ -28,6 +32,7 @@ const STRENGTH_HINT = {
   agency: "агентство, а не работодатель",
   list: "компания из готового списка, сигнала найма нет",
   tender: "заказчик из извещения ЕИС: бюджет опубликован, контакты открыты",
+  registry: "компания из реестра по виду деятельности и региону: найма нет, есть ИНН и директор",
 };
 
 const state = {
@@ -572,15 +577,11 @@ function channelCell(lead) {
     other = `<span class="channel ok">${escapeHtml(lead.best_value || "")}</span>`;
   } else if (lead.channels_guess > 0) {
     other = `<span class="channel guess">${escapeHtml(lead.best_value || "")}</span>`;
-  } else if (lead.company_tg) {
-    other = `<span class="channel company">@${escapeHtml(lead.company_tg)}</span>
-      <div class="channel-sub">канал компании, не ЛПР</div>`;
-  } else if (lead.company_mail) {
-    other = `<span class="channel company">${escapeHtml(lead.company_mail)}</span>
-      <div class="channel-sub">адрес компании, не ЛПР</div>`;
-  } else if (!lead.channels_total) {
-    other = lead.phone ? "" : `<span class="channel none">не найден</span>`;
-  } else {
+  } else if (!lead.channels_total && !lead.phone) {
+    // Почта и телеграм компании уже стоят строкой выше, повторять их здесь
+    // незачем: один контакт должен занимать одну строку.
+    other = `<span class="channel none">не найден</span>`;
+  } else if (lead.channels_total) {
     other = `<span class="channel none">не прошёл проверку</span>`;
   }
   return `${phone}${other}${company}`;
@@ -880,7 +881,10 @@ function renderTable() {
                 ]
                   .filter(Boolean)
                   .join(" · ") || "заказчик ЕИС"
-              : lead.domain || "домен не найден"
+              // У компании из реестра домена нет по природе. Писать «домен не
+              // найден» значит показывать нехватку вместо того, что есть:
+              // ИНН это то, чем компания проверяется в сервисе ФНС.
+              : lead.domain || (lead.inn ? `ИНН ${lead.inn}` : "домен не найден")
           )}</div>
         </td>
         <td><span class="chip ${strength}" title="${escapeHtml(

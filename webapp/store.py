@@ -486,11 +486,13 @@ SELECT
     (SELECT cc.value FROM company_channels cc WHERE cc.company_id = c.id
         AND cc.kind = 'email'
         ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_mail,
+    -- Телефон сюда не входит: у него своя колонка в строке. Иначе один и тот
+    -- же номер показывался дважды, во второй раз как «соцсеть компании».
     (SELECT cc.kind FROM company_channels cc WHERE cc.company_id = c.id
-        AND cc.kind NOT IN ('telegram', 'email')
+        AND cc.kind NOT IN ('telegram', 'email', 'phone')
         ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_social_kind,
     (SELECT cc.value FROM company_channels cc WHERE cc.company_id = c.id
-        AND cc.kind NOT IN ('telegram', 'email')
+        AND cc.kind NOT IN ('telegram', 'email', 'phone')
         ORDER BY cc.is_valid DESC, cc.strength DESC, cc.id ASC LIMIT 1)           AS company_social,
     (SELECT COUNT(*) FROM company_channels cc WHERE cc.company_id = c.id)         AS company_channels_total,
     (SELECT a.verdict FROM arbiter_verdicts a WHERE a.company_id = c.id)          AS arbiter_verdict,
@@ -1507,7 +1509,12 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
         }
         tier = card.get("tier") or {}
         company_kinds = kind_map(card["company_channels"])
-        company_contacts = "; ".join(f"{kind}:{value}" for kind, value in company_kinds.items())
+        # Телефон в этой колонке не нужен: под него есть отдельный столбец
+        # «Телефон» и столбец «Чей номер». Иначе в выгрузке один и тот же
+        # номер стоит дважды, и клиент не понимает, контактов два или один.
+        company_contacts = "; ".join(
+            f"{kind}:{value}" for kind, value in company_kinds.items() if kind != "phone"
+        )
         common = {
             "company": company["name"],
             "domain": company["domain"],
