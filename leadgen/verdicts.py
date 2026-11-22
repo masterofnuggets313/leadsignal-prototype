@@ -45,6 +45,10 @@ def apply_to_channels(channels: list[Channel], verdicts: dict[tuple[str, str], s
         if decision == VERDICT_YES:
             channel.strength = max(int(channel.strength or 0), 2)
             channel.is_valid = True
+            # Подтвержденный человеком адрес больше не гипотеза по шаблону:
+            # иначе он оставался в счетчике «канал-гипотеза» и не поднимал
+            # температуру, хотя решение уже принято.
+            channel.guessed = False
             channel.check_note = (
                 f"{MANUAL_NOTE}; {channel.check_note}" if channel.check_note else MANUAL_NOTE
             )

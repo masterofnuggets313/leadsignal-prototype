@@ -333,6 +333,80 @@ def main() -> int:
     checks.append(("второй вызов ничего не находит", store.recover_interrupted_runs() == 0))
     checks.append(("всего исправлен один прогон", fixed == 1))
 
+    # Ручные решения. Раньше «не тот» удалял канал только в той карточке, где
+    # нажали кнопку: в прошлых прогонах и в «Из базы» он возвращался, и
+    # обещание «больше не появится» ломалось на первом же переходе.
+    print("\n[ручные решения применяются на чтении]")
+    fresh_db()
+    verdict_run = make_run(days_ago(1))
+    seed_company(verdict_run, domain="verdict.ru", name="Вердикт")
+    before = store.list_leads(verdict_run)
+    checks.append(("до решения каналов два", before and before[0]["channels_total"] == 2))
+
+    store.save_verdict("telegram", "@ivan", "no")
+    after = store.list_leads(verdict_run)
+    checks.append(("снятый канал пропал из прогона", after and after[0]["channels_total"] == 1))
+    checks.append(("снятый канал не стал лучшим", after and after[0]["best_kind"] == "email"))
+    rows = store.export_rows(run_id=verdict_run)
+    checks.append(("снятый канал не попал в выгрузку",
+                   all("ivan" not in (r["telegram"] or "") for r in rows)))
+    base = store.list_base_companies(limit=50)
+    checks.append(("снятый канал не попал в базу",
+                   all("ivan" not in (c.get("base_key") or "") for c in base)))
+
+    # «Тот» поднимает канал до силы 2. Без пересчета статуса рядом с ручным
+    # подтверждением оставалось бы «вероятно», то есть два ответа на один
+    # вопрос в одной строке.
+    store.save_verdict("email", "i@acme.ru", "yes")
+    base = store.list_base_companies(limit=50)
+    checks.append(("подтвержденный вручную канал стал проверенным",
+                   base and base[0]["contacts_verified"] == 1))
+    checks.append(("осталось два канала: снятый ушел, подтвержденный остался",
+                   base and base[0]["contacts"] == 1))
+
+    # Подтверждение вручную снимает признак гипотезы. Без этого адрес
+    # оставался в колонке «канал-гипотеза» и не поднимал температуру, хотя
+    # человек уже открыл страницу и сказал, что адрес верный.
+    print("\n[подтверждение вручную снимает гипотезу]")
+    fresh_db()
+    guess_run = make_run(days_ago(1))
+    guess_company = seed_company(guess_run, domain="guess.ru", name="Гипотеза")
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE channels SET guessed = 1, source_kind = 'email_pattern'"
+            " WHERE kind = 'email' AND person_id IN"
+            " (SELECT id FROM people WHERE company_id = ?)",
+            (guess_company,),
+        )
+    before = store.list_leads(guess_run)[0]
+    checks.append(("до решения почта это гипотеза", before["channels_guess"] == 1))
+    store.save_verdict("email", "i@acme.ru", "yes")
+    after = store.list_leads(guess_run)[0]
+    checks.append(("после решения гипотез не осталось", after["channels_guess"] == 0))
+    checks.append(("подтвержденный канал стал проверенным", after["channels_valid"] == 2))
+
+    # Счетчик на кнопке «Из базы» и сама выборка должны отвечать одним числом.
+    # Раньше кнопка считала домены и обещала 18 карточек при 543 в выборке.
+    print("\n[счетчик базы совпадает с выборкой]")
+    fresh_db()
+    count_run = make_run(days_ago(1))
+    seed_company(count_run, domain="one.ru", name="Первая", inn="7701111111")
+    seed_company(count_run, domain="", name="Вторая", inn="7702222222")
+    seed_company(count_run, domain="", name="Третья", inn="")
+    listed = store.list_base_companies(limit=100)
+    checks.append(("счетчик равен числу карточек",
+                   store.count_base_companies() == len(listed) == 3))
+
+    # Встроенный lower() в SQLite не понижает кириллицу, поэтому «ПРОФКЛИН»
+    # и «Профклин» считались двумя компаниями.
+    print("\n[регистр кириллицы не делит компании]")
+    fresh_db()
+    case_run = make_run(days_ago(1))
+    seed_company(case_run, domain="", name="ПРОФКЛИН", inn="")
+    seed_company(case_run, domain="", name="Профклин", inn="")
+    overview = store.base_overview()
+    checks.append(("ПРОФКЛИН и Профклин это одна компания", overview["companies"] == 1))
+
     # Территория из ЕГРЮЛ. У компании из реестра ФНС сайта нет, город в сигнале
     # это субъект, а точный адрес приходит только из ЕГРЮЛ. Если адрес ЕГРЮЛ не
     # встанет первым в цепочке, карточка покажет область вместо города.

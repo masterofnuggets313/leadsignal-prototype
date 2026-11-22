@@ -560,6 +560,9 @@ def list_leads(run_id: int) -> list[dict]:
         result = [dict(row) for row in rows]
         person_ids = [row["person_id"] for row in result if row["person_id"]]
         company_ids = [row["id"] for row in result]
+        # Ручные решения применяются здесь, а не только при записи: иначе
+        # снятый канал возвращался бы при каждом открытии прогона.
+        verdicts = _verdicts_from(conn)
 
         by_person: dict[int, list] = {}
         if person_ids:
@@ -568,9 +571,10 @@ def list_leads(run_id: int) -> list[dict]:
                 f"SELECT * FROM channels WHERE person_id IN ({marks})", person_ids
             ).fetchall()
             for channel in channels:
-                by_person.setdefault(channel["person_id"], []).append(
-                    _decorate(channel, "person")
-                )
+                item = _verdict_channel(channel, verdicts, "person")
+                if item is None:
+                    continue
+                by_person.setdefault(channel["person_id"], []).append(item)
 
         by_company: dict[int, list] = {}
         if company_ids:
@@ -580,9 +584,26 @@ def list_leads(run_id: int) -> list[dict]:
                 company_ids,
             ).fetchall()
             for channel in company_channels:
-                by_company.setdefault(channel["company_id"], []).append(
-                    _decorate(channel, "company")
-                )
+                item = _verdict_channel(channel, verdicts, "company")
+                if item is None:
+                    continue
+                by_company.setdefault(channel["company_id"], []).append(item)
+
+    # Счётчики каналов в LEAD_SQL посчитаны по строкам базы, без оглядки на
+    # решения. После фильтрации они врут, поэтому пересчитываем их из того же
+    # списка, который уходит в интерфейс.
+    if verdicts:
+        for row in result:
+            personal = by_person.get(row["person_id"] or 0, [])
+            valid = [c for c in personal if c.get("is_valid")]
+            row["channels_total"] = len(personal)
+            row["channels_valid"] = sum(1 for c in valid if not c.get("guessed"))
+            row["channels_guess"] = sum(1 for c in valid if c.get("guessed"))
+            preferred = sorted(
+                valid, key=lambda c: 0 if (c.get("kind") or "") == "telegram" else 1
+            )
+            row["best_kind"] = preferred[0]["kind"] if preferred else None
+            row["best_value"] = preferred[0]["value"] if preferred else None
 
     # Температура считается по тем же правилам, что в карточке и выгрузке:
     # одна формула на три экрана, иначе «горячий» в списке и «тёплый»
@@ -1124,7 +1145,7 @@ def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], s
                 note = "подтверждено вручную"
                 for pid in person_ids:
                     cur = conn.execute(
-                        "UPDATE channels SET strength = 2, is_valid = 1,"
+                        "UPDATE channels SET strength = 2, is_valid = 1, guessed = 0,"
                         " check_note = CASE"
                         "   WHEN instr(check_note, ?) > 0 THEN check_note"
                         "   WHEN check_note = '' THEN ?"
@@ -1142,6 +1163,8 @@ def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], s
                             "UPDATE people SET verdict = 'yes' WHERE id = ?", (pid,)
                         )
                 conn.execute(
+                    # У company_channels колонки guessed нет: гипотезы по шаблону
+                    # бывают только у человека.
                     "UPDATE company_channels SET strength = 2, is_valid = 1,"
                     " check_note = CASE"
                     "   WHEN instr(check_note, ?) > 0 THEN check_note"
@@ -1165,12 +1188,16 @@ def base_overview(ttl_days: int = 14) -> dict:
     with connect() as conn:
         # Компании считаются по названию, а не по строкам: каждый прогон пишет
         # свою строку, и «1411 компаний» при 627 разных звучало бы как обман.
+        # py_lower, а не lower: встроенный в SQLite не понижает кириллицу,
+        # и «ПРОФКЛИН» с «Профклин» посчитались бы двумя компаниями.
         row = conn.execute(
-            "SELECT COUNT(DISTINCT lower(name)) AS companies,"
-            " COUNT(DISTINCT CASE WHEN domain <> '' THEN lower(domain) END) AS domains"
+            "SELECT COUNT(DISTINCT py_lower(name)) AS companies,"
+            " COUNT(DISTINCT CASE WHEN domain <> '' THEN py_lower(domain) END) AS domains"
             " FROM companies"
         ).fetchone()
-        people = conn.execute("SELECT COUNT(DISTINCT full_name) AS people FROM people").fetchone()
+        people = conn.execute(
+            "SELECT COUNT(DISTINCT py_lower(full_name)) AS people FROM people"
+        ).fetchone()
         contacts = conn.execute(
             # strength >= 2, а не is_valid: is_valid=1 значит «проверка не
             # провалилась», и под это подпадают каналы, где совпало только
@@ -1239,6 +1266,54 @@ def _decorate(channel, level: str = "person") -> dict:
     if (item.get("kind") or "") == "phone":
         item["pretty"] = phones.pretty(item.get("value") or "")
         item["phone_kind"] = phones.kind_label(item.get("value") or "")
+    return item
+
+
+def _verdict_key(kind: str, value: str) -> tuple[str, str]:
+    """Ключ ручного решения: тип и значение без собаки и в нижнем регистре."""
+    return ((kind or "").strip().lower(), (value or "").strip().lstrip("@").lower())
+
+
+def _verdicts_from(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    """Все ручные решения из базы: {(тип, значение): 'yes'|'no'}."""
+    rows = conn.execute("SELECT kind, value, verdict FROM channel_verdicts").fetchall()
+    return {(row["kind"], (row["value"] or "").lower()): row["verdict"] for row in rows}
+
+
+MANUAL_NOTE = "подтверждено вручную"
+
+
+def _verdict_channel(channel, verdicts: dict[tuple[str, str], str],
+                     level: str = "person") -> dict | None:
+    """Канал с учётом ручных решений. `None` значит «не показывать».
+
+    Решения применяются на чтении, а не удалением строк. Удаление чинит
+    только ту карточку, где нажали кнопку: в прошлых прогонах и в «Из базы»
+    канал оставался, и обещание «больше не появится» ломалось на первом же
+    переходе. Здесь один фильтр на все пути чтения.
+
+    «Не тот» не возвращаем вовсе. «Тот» поднимаем до силы 2 и пересчитываем
+    статус, иначе рядом с ручным подтверждением осталось бы «вероятно».
+    """
+    item = _decorate(channel, level)
+    if not verdicts:
+        return item
+    decision = verdicts.get(_verdict_key(item.get("kind"), item.get("value")))
+    if decision == "no":
+        return None
+    if decision == "yes":
+        item["strength"] = max(int(item.get("strength") or 0), 2)
+        item["is_valid"] = 1
+        # Гипотеза по шаблону перестает быть гипотезой: адрес подтвердил
+        # человек, открыв страницу. Без этого канал оставался в колонке
+        # «Канал-гипотеза» и не поднимал температуру, хотя решение принято.
+        item["guessed"] = 0
+        note = item.get("check_note") or ""
+        if MANUAL_NOTE not in note:
+            item["check_note"] = f"{MANUAL_NOTE}; {note}" if note else MANUAL_NOTE
+        item["status"] = contact_status.status(item, level)
+        item["status_label"] = contact_status.STATUS_LABELS[item["status"]]
+        item["reason"] = contact_status.explain(item, level)
     return item
 
 
@@ -1341,6 +1416,7 @@ def _family_core(conn: sqlite3.Connection, key_of: dict[int, object]) -> dict:
     for channel in channels:
         by_person.setdefault(channel["person_id"], []).append(channel)
 
+    verdicts = _verdicts_from(conn)
     out: dict = {}
     seen_people: set[tuple] = set()
     seen_company: set[tuple] = set()
@@ -1354,10 +1430,13 @@ def _family_core(conn: sqlite3.Connection, key_of: dict[int, object]) -> dict:
         card = out.setdefault(key_id, {"people": [], "company_channels": []})
         own: dict[tuple, dict] = {}
         for channel in by_person.get(person["id"], []):
-            ckey = ((channel["kind"] or "").lower(), (channel["value"] or "").lower())
+            item = _verdict_channel(channel, verdicts, "person")
+            if item is None:
+                continue
+            ckey = ((item["kind"] or "").lower(), (item["value"] or "").lower())
             previous = own.get(ckey)
-            if previous is None or int(channel["strength"] or 0) > int(previous["strength"] or 0):
-                own[ckey] = _decorate(channel, "person")
+            if previous is None or int(item["strength"] or 0) > int(previous["strength"] or 0):
+                own[ckey] = item
         item = dict(person)
         item["channels"] = sorted(
             own.values(),
@@ -1369,13 +1448,16 @@ def _family_core(conn: sqlite3.Connection, key_of: dict[int, object]) -> dict:
         card["people"].append(item)
 
     for channel in company_channels:
-        key_id = key_of.get(channel["company_id"], "")
-        key = (key_id, (channel["kind"] or "").lower(), (channel["value"] or "").lower())
+        item = _verdict_channel(channel, verdicts, "company")
+        if item is None:
+            continue
+        key_id = key_of.get(item["company_id"], "")
+        key = (key_id, (item["kind"] or "").lower(), (item["value"] or "").lower())
         if key in seen_company:
             continue
         seen_company.add(key)
         card = out.setdefault(key_id, {"people": [], "company_channels": []})
-        card["company_channels"].append(_decorate(channel, "company"))
+        card["company_channels"].append(item)
 
     labels = conn.execute(
         f"SELECT company_id, value FROM statuses WHERE company_id IN ({idmarks})", ids
@@ -1415,13 +1497,26 @@ def count_base_companies() -> int:
 
     Нужно плану поиска: без этого числа форма не может честно показать
     «Из базы» серым, когда база пуста, и человек жмет кнопку в пустоту.
-    Считаются только домены: карточки без сайта и без контактов это следы
-    таймаутов, а не лиды.
+
+    Ключ тот же, что у выборки: ИНН, потом домен, потом название. Пока здесь
+    считались только домены, форма писала «в базе 18 компаний», а кнопка
+    отдавала 543 карточки. Два числа об одном и том же расходятся на глазах
+    у клиента, и веры после этого нет ни одному.
     """
     with connect() as conn:
+        expr = _base_key("c")
+        # Пустые карточки не считаем: выборка их тоже выбрасывает, а карточка
+        # без людей и без контактов это след таймаута, а не лид. Иначе кнопка
+        # обещает 597, а отдает 543, и это ровно то расхождение, из-за
+        # которого число переделывали.
         row = conn.execute(
-            "SELECT COUNT(DISTINCT domain) FROM companies"
-            " WHERE domain IS NOT NULL AND TRIM(domain) <> ''"
+            f"SELECT COUNT(*) FROM ("
+            f"  SELECT {expr} AS k FROM companies c JOIN runs r ON c.run_id = r.id"
+            "   WHERE r.status = 'done'"
+            "     AND c.id IN (SELECT company_id FROM people"
+            "                  UNION SELECT company_id FROM company_channels)"
+            "   GROUP BY k"
+            ")"
         ).fetchone()
     return int(row[0] or 0) if row else 0
 
