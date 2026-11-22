@@ -12,7 +12,7 @@ from .models import Channel, Company, Evidence, Person, Resolution
 from .normalize import infer_email_pattern
 from .resolve import build_resolution, merge_people
 from .sources import EgrulSource, WebsiteSource, domain_for, email_candidates, fetch
-from . import providers, social
+from . import companium, providers, social
 from .telegram import check_handle
 from .verify import SOCIAL_KINDS, check_email, check_social, verify_person_channels
 
@@ -94,6 +94,7 @@ class Pipeline:
         # разные факты, и в карточке они должны выглядеть по-разному.
         self.telegram_note = ""
         self.vk_note = ""
+        self.companium_note = ""
 
         # Сайт идёт первым: из подвала страницы берётся ИНН, а без него
         # ЕГРЮЛ ищет по названию и находит не то юрлицо.
@@ -150,6 +151,21 @@ class Pipeline:
 
         resolution = build_resolution(company, people, self.cfg)
         resolution.company_channels = self._company_channels(company)
+        # Номер, который уже стоит у человека, не дублируется на компанию.
+        # Один и тот же телефон с двумя источниками выглядит в карточке как
+        # два разных контакта, хотя позвонить можно по одному.
+        person_phones = {
+            channel.value
+            for person in people
+            for channel in person.channels
+            if channel.kind == "phone"
+        }
+        if person_phones:
+            resolution.company_channels = [
+                channel
+                for channel in resolution.company_channels
+                if not (channel.kind == "phone" and channel.value in person_phones)
+            ]
         # Телефон проверяется последним и отдельной строкой: это не «еще один
         # канал», а условие готовности лида. Без номера карточка не продается,
         # и клиент должен увидеть это в причинах, а не догадаться по пустой
@@ -574,6 +590,74 @@ class Pipeline:
                     observed.append(channel.value)
         return infer_email_pattern(domain, observed, [p.full_name for p in people])
 
+    def companium_channels(self, company: Company, existing: list[Channel]) -> list[Channel]:
+        """Телефон и почта компании из карточки по ИНН.
+
+        Реестр ФНС даёт название и ОКВЭД, ЕГРЮЛ даёт директора, но телефона
+        не публикует ни один из них. Поэтому у компании из реестра карточка
+        оставалась без номера, и это выглядело как пустая выдача, хотя
+        работа была сделана. Здесь добирается именно контакт.
+
+        Дубли не создаются: если номер уже пришёл с сайта, он точнее, потому
+        что увиден в первоисточнике. Запрашиваем только недостающее, чтобы не
+        тратить ограниченный лимит сервиса.
+        """
+        self.companium_note = ""
+        if not self.cfg["sources"].get("companium", True):
+            return []
+
+        has_phone = any(c.kind == "phone" for c in existing)
+        has_mail = any(c.kind == "email" for c in existing)
+        if has_phone and has_mail:
+            return []
+
+        inn = (company.inn or "").strip()
+        if not inn:
+            self.companium_note = "ИНН неизвестен, контакты по карточке не искали"
+            return []
+
+        card = companium.lookup(inn)
+        if not card.has_contacts:
+            self.companium_note = card.note or "контакты не опубликованы"
+            return []
+
+        found: list[Channel] = []
+        if not has_phone:
+            for number in card.phones[:2]:
+                found.append(
+                    Channel(
+                        kind="phone",
+                        value=number,
+                        source_kind="companium",
+                        source_url=card.url,
+                        is_valid=True,
+                        check_note=(
+                            "номер опубликован компанией; взят из карточки "
+                            "companium.ru, первоисточник не проверялся"
+                        ),
+                        guessed=False,
+                        strength=2,
+                    )
+                )
+        if not has_mail:
+            for address in card.emails[:2]:
+                found.append(
+                    Channel(
+                        kind="email",
+                        value=address,
+                        source_kind="companium",
+                        source_url=card.url,
+                        is_valid=True,
+                        check_note=(
+                            "адрес опубликован компанией; взят из карточки "
+                            "companium.ru, первоисточник не проверялся"
+                        ),
+                        guessed=False,
+                        strength=1,
+                    )
+                )
+        return found
+
     def _company_channels(self, company: Company) -> list[Channel]:
         """Каналы компании из подвала и страницы контактов.
 
@@ -790,6 +874,12 @@ class Pipeline:
                         strength=2,
                     )
                 )
+
+        # Телефон и почта из карточки компании по ИНН. Реестр ФНС и ЕГРЮЛ
+        # телефона не публикуют вовсе, поэтому без этого шага карточка
+        # остаётся без главного контакта, и заказчик справедливо считает
+        # выдачу пустой: звонить некуда.
+        channels.extend(self.companium_channels(company, channels))
 
         # Один и тот же аккаунт мог прийти и из подвала, и из телефона.
         seen_values: set[str] = set()

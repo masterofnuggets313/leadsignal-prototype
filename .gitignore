@@ -53,3 +53,14 @@ venv/
 .DS_Store
 Thumbs.db
 *.bak*
+
+# Промежуточные выгрузки закупок и контактов: те же ФИО, почты и телефоны,
+# что и в tenders.json. В git не место.
+data/tenders-a.json
+data/tenders-b.json
+data/tenders-c.json
+data/tenders-extra.json
+_2gis-probe.py
+_2gis.png
+_phone-probe.py
+_sbis.html

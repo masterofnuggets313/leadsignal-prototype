@@ -412,6 +412,10 @@ def collect(
         # контактов в них нет, и старый счетчик их не видел.
         saved_total = 0
         people_total = 0
+        # Сколько карточек получили телефон. Это главная цифра прогона: без
+        # номера строка не лид, и «нашлось 20 компаний» без неё читается как
+        # обещание, которого нет.
+        phones_total = 0
 
         for index, (signal, profile) in enumerate(picked, start=1):
             progress(
@@ -439,12 +443,19 @@ def collect(
                 people: list = []
                 if company.inn:
                     people = pipeline.egrul.lookup(company)
+                # Сайта нет, значит телефона с сайта тоже нет. У компании из
+                # реестра это единственный шанс получить номер: без него в
+                # карточке нечего показывать, кроме названия.
+                contact_channels = pipeline.companium_channels(company, [])
+                if any(channel.kind == "phone" for channel in contact_channels):
+                    phones_total += 1
                 company_id = add_company(
                     run_id,
                     signal,
                     profile,
                     party=pipeline.egrul.last_party,
-                    egrul_note=pipeline.egrul.last_note,
+                    egrul_note=pipeline.egrul.last_note or pipeline.companium_note,
+                    company_channels=contact_channels,
                 )
                 saved_total += 1
                 if people:
@@ -507,12 +518,17 @@ def collect(
             # company.inn заполняется обходом сайта, поэтому читаем его
             # после process, а не до.
             party = pipeline.egrul.last_party
+            # Причина «нет телефона» должна быть видна в карточке: иначе
+            # пустой контакт читается как небрежность сбора.
+            note = " ".join(
+                part for part in (pipeline.egrul.last_note, pipeline.companium_note) if part
+            )
             company_id = add_company(
                 run_id,
                 signal,
                 profile,
                 party=party,
-                egrul_note=pipeline.egrul.last_note,
+                egrul_note=note,
                 company_channels=resolution.company_channels,
             )
 
@@ -527,9 +543,9 @@ def collect(
         # сколько карточек пришло из базы.
         if source == "msp":
             summary = (
-                f"{registry_label}: {saved_total} компаний, с человеком: {people_total}. "
-                "Сайта и контактов в реестре нет, телефон появится только после "
-                "поиска сайта"
+                f"{registry_label}: {saved_total} компаний, с человеком: {people_total}, "
+                f"с телефоном: {phones_total}. Телефон берётся из карточки компании "
+                "по ИНН, реестр его не публикует"
             )
             if registry_note:
                 summary = f"{summary}. {registry_note}"

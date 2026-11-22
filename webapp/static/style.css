@@ -503,6 +503,39 @@ tbody tr:last-child td { border-bottom: none; }
   white-space: nowrap;
 }
 
+/* Телефон в строке таблицы. Крупнее прочих каналов: это главный контакт,
+   и он должен читаться с расстояния вытянутой руки, а не искаться. */
+.ch-phone {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.ch-phone a {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ok);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.ch-phone a:hover { text-decoration: underline; }
+
+.ch-phone .ch-owner {
+  font-size: 10px;
+  color: var(--dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ch-phone.is-missing {
+  font-size: 12px;
+  color: var(--dim);
+  margin-bottom: 3px;
+}
+
 .status-select {
   height: 28px;
   padding: 0 24px 0 8px;

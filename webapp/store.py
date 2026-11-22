@@ -556,6 +556,13 @@ def list_leads(run_id: int) -> list[dict]:
             "channels": personal,
         }] if row["person_id"] else []
         row.update(tier_mod.classify(people, company_channels))
+        # Сам номер в строке списка. Без него в таблице стоял «телефона нет»
+        # у компании, у которой номер есть: владелец номера считался, а
+        # значение не выбиралось вовсе.
+        phone, owner = _best_phone(people, company_channels)
+        row["phone"] = phone
+        row["phone_pretty"] = phones.pretty(phone) if phone else ""
+        row["phone_owner"] = owner or row.get("phone_owner") or ""
 
     # Порядок строк. В SQL приоритета нет: он считается здесь же, из каналов.
     # Без этой сортировки таблица выходила в порядке вставки, и у закупок, где
@@ -750,7 +757,8 @@ def stats(run_id: int) -> dict:
             "SELECT"
             " COUNT(DISTINCT CASE WHEN cc.kind = 'telegram' THEN cc.company_id END) AS tg,"
             " COUNT(DISTINCT CASE WHEN cc.kind = 'email' THEN cc.company_id END) AS mail,"
-            " COUNT(DISTINCT CASE WHEN cc.kind NOT IN ('telegram','email')"
+            " COUNT(DISTINCT CASE WHEN cc.kind = 'phone' THEN cc.company_id END) AS phone,"
+            " COUNT(DISTINCT CASE WHEN cc.kind NOT IN ('telegram','email','phone')"
             "   THEN cc.company_id END) AS social"
             " FROM company_channels cc JOIN companies c ON cc.company_id = c.id"
             " WHERE c.run_id = ?",
@@ -774,6 +782,7 @@ def stats(run_id: int) -> dict:
         "channels_guessed": channels["guessed"] or 0,
         "company_tg": company_tg["tg"] or 0,
         "company_mail": company_tg["mail"] or 0,
+        "company_phone": company_tg["phone"] or 0,
         "company_social": company_tg["social"] or 0,
         "marked_yes": marked["yes"] or 0,
         "marked_no": marked["no"] or 0,

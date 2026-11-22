@@ -510,6 +510,12 @@ function renderRun(run, stats) {
     ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
     ["Канал ЛПР ≈", fmt(stats.channels_probable)],
     ["Контакты компании", `${fmt(stats.company_tg)}<small> tg · ${fmt(stats.company_mail)} mail · ${fmt(stats.company_social)} соц</small>`],
+    // Телефон отдельной клеткой: это главный контакт, и он не должен тонуть
+    // в строке про почту и соцсети.
+    [
+      "С телефоном",
+      `${fmt(stats.company_phone || 0)}<small> / ${fmt(stats.companies)}</small>`,
+    ],
     ["Канал-гипотеза", fmt(stats.channels_guessed)],
     [
       "Размечено вручную",
@@ -539,6 +545,20 @@ function renderEmpty(title, text) {
 }
 
 function channelCell(lead) {
+  // Телефон отдельной строкой сверху: это первое, что нужно продавцу, и
+  // единственное, без чего лид не работает. Раньше номер жил только в
+  // карточке, и в списке его не было видно вообще.
+  const phone = lead.phone
+    ? `<div class="ch-phone">
+         <a href="tel:${escapeHtml(lead.phone)}">${escapeHtml(
+           lead.phone_pretty || lead.phone
+         )}</a>
+         <span class="ch-owner">${lead.phone_owner === "личный" ? "личный" : "компании"}</span>
+       </div>`
+    : `<div class="ch-phone is-missing" title="${escapeHtml(
+        lead.egrul_note || "номер не опубликован ни на сайте, ни в карточке компании"
+      )}">телефона нет</div>`;
+
   const extra = [];
   if (lead.company_tg) extra.push(`tg: @${escapeHtml(lead.company_tg)}`);
   if (lead.company_mail) extra.push(escapeHtml(lead.company_mail));
@@ -547,24 +567,23 @@ function channelCell(lead) {
     ? `<div class="channel-sub">компания: ${extra.join(" · ")}</div>`
     : "";
 
+  let other = "";
   if (lead.channels_valid > 0) {
-    return `<span class="channel ok">${escapeHtml(lead.best_value || "")}</span>${company}`;
-  }
-  if (lead.channels_guess > 0) {
-    return `<span class="channel guess">${escapeHtml(lead.best_value || "")}</span>${company}`;
-  }
-  if (lead.company_tg) {
-    return `<span class="channel company">@${escapeHtml(lead.company_tg)}</span>
+    other = `<span class="channel ok">${escapeHtml(lead.best_value || "")}</span>`;
+  } else if (lead.channels_guess > 0) {
+    other = `<span class="channel guess">${escapeHtml(lead.best_value || "")}</span>`;
+  } else if (lead.company_tg) {
+    other = `<span class="channel company">@${escapeHtml(lead.company_tg)}</span>
       <div class="channel-sub">канал компании, не ЛПР</div>`;
-  }
-  if (lead.company_mail) {
-    return `<span class="channel company">${escapeHtml(lead.company_mail)}</span>
+  } else if (lead.company_mail) {
+    other = `<span class="channel company">${escapeHtml(lead.company_mail)}</span>
       <div class="channel-sub">адрес компании, не ЛПР</div>`;
+  } else if (!lead.channels_total) {
+    other = lead.phone ? "" : `<span class="channel none">не найден</span>`;
+  } else {
+    other = `<span class="channel none">не прошёл проверку</span>`;
   }
-  if (!lead.channels_total) {
-    return `<span class="channel none">не найден</span>`;
-  }
-  return `<span class="channel none">не прошёл проверку</span>`;
+  return `${phone}${other}${company}`;
 }
 
 /* ---------------- потенциал и фильтры ---------------- */
@@ -637,6 +656,11 @@ function visibleLeads() {
     const ta = TIER_ORDER.indexOf(tierOf(a));
     const tb = TIER_ORDER.indexOf(tierOf(b));
     if (ta !== tb) return ta - tb;
+    // Внутри группы первыми идут те, кому можно позвонить. Лид без телефона
+    // продавцу бесполезен, сколько бы каналов рядом ни нашлось.
+    const pa = a.phone ? 1 : 0;
+    const pb = b.phone ? 1 : 0;
+    if (pa !== pb) return pb - pa;
     return (b.priority || 0) - (a.priority || 0);
   });
   return rows;
