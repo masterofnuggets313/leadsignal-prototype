@@ -48,7 +48,8 @@ def days_ago(n: int) -> str:
     return (datetime.now() - timedelta(days=n)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def seed_company(run_id: int, domain: str = "acme.ru", name: str = "Acme") -> int:
+def seed_company(run_id: int, domain: str = "acme.ru", name: str = "Acme",
+                 inn: str = "") -> int:
     """Компания с одним человеком, двумя каналами и контактами компании."""
     signal = ListSignal(company=name, area="Москва", roles=["директор"])
     company_id = store.add_company(
@@ -80,7 +81,10 @@ def seed_company(run_id: int, domain: str = "acme.ru", name: str = "Acme") -> in
     # Домен в прототипе приходит из профиля работодателя, а здесь профиля нет —
     # проставляем руками, иначе проверять поиск по домену не на чем.
     with store.connect() as conn:
-        conn.execute("UPDATE companies SET domain = ? WHERE id = ?", (domain, company_id))
+        conn.execute(
+            "UPDATE companies SET domain = ?, inn = ? WHERE id = ?",
+            (domain, inn, company_id),
+        )
     return company_id
 
 
@@ -287,6 +291,47 @@ def main() -> int:
                    overview["contacts"] == 0))
     checks.append(("вероятные посчитаны отдельно",
                    overview["contacts_probable"] == 2))
+
+    # Ключ карточки в базе. Раньше им был домен, и всё, у кого домена нет,
+    # в базу не попадало: заказчики ЕИС и компании из реестра ФНС сайта не
+    # имеют. На живой базе это 92 процента накопленного, а «Из базы» показывала
+    # 18 доменов из 1411 строк.
+    print("\n[ключ базы: ИНН, потом домен, потом название]")
+    fresh_db()
+    inn_run = make_run(days_ago(2))
+    seed_company(inn_run, domain="", name="Ромашка", inn="7701234567")
+    seed_company(inn_run, domain="", name="ООО Ромашка", inn="7701234567")
+    seed_company(inn_run, domain="", name="Дворец культуры", inn="")
+    later_run = make_run(days_ago(1))
+    seed_company(later_run, domain="romashka.ru", name="Ромашка", inn="7701234567")
+    base = store.list_base_companies(limit=50)
+    keys = [c.get("base_key") for c in base]
+    checks.append(("карточка без домена в базу попала",
+                   any(c["name"] == "Дворец культуры" for c in base)))
+    checks.append(("одна карточка на ИНН, а не на название",
+                   keys.count("7701234567") == 1))
+    checks.append(("по ИНН победил свежий снимок",
+                   any(c.get("base_key") == "7701234567"
+                       and c["domain"] == "romashka.ru" for c in base)))
+    checks.append(("карточка без ИНН и домена ключуется названием",
+                   "дворец культуры" in keys))
+
+    # Прогон, переживший падение процесса. Блокировка живет в памяти, поэтому
+    # после рестарта строка остается running, и интерфейс опрашивает ее вечно.
+    print("\n[прерванный прогон не висит в running]")
+    fresh_db()
+    stuck = make_run(days_ago(0), status="running")
+    finished = make_run(days_ago(1), status="done")
+    fixed = store.recover_interrupted_runs()
+    with store.connect() as conn:
+        stuck_row = conn.execute("SELECT * FROM runs WHERE id = ?", (stuck,)).fetchone()
+        done_row = conn.execute("SELECT * FROM runs WHERE id = ?", (finished,)).fetchone()
+    checks.append(("прерванный прогон помечен как ошибка", stuck_row["status"] == "error"))
+    checks.append(("в заметке сказано, что прогон прерван", "прерван" in stuck_row["note"]))
+    checks.append(("время завершения проставлено", bool(stuck_row["finished_at"])))
+    checks.append(("завершенный прогон не тронут", done_row["status"] == "done"))
+    checks.append(("второй вызов ничего не находит", store.recover_interrupted_runs() == 0))
+    checks.append(("всего исправлен один прогон", fixed == 1))
 
     # Территория из ЕГРЮЛ. У компании из реестра ФНС сайта нет, город в сигнале
     # это субъект, а точный адрес приходит только из ЕГРЮЛ. Если адрес ЕГРЮЛ не

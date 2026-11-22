@@ -58,7 +58,10 @@ def _channel_cell(resolution: Resolution) -> str:
             cls = "guess" if channel.is_valid else "bad"
         else:
             cls = "ok" if channel.is_valid else "bad"
-        label = "TG" if channel.kind == "telegram" else "mail"
+        # Телефон подписывался как «mail», и в отчёте стояло `mail: 74959886868`.
+        label = {"telegram": "TG", "phone": "тел.", "email": "mail"}.get(
+            channel.kind, channel.kind
+        )
         parts.append(
             f'<div class="ch {cls}">{label}: {_esc(channel.value)}</div>'
             f'<div class="note">{_esc(channel.check_note)}</div>'

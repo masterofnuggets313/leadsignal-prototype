@@ -165,20 +165,61 @@ STATUS_LABELS = {
 }
 
 
+def _py_lower(value) -> str:
+    """Нижний регистр средствами Python, а не SQLite.
+
+    Встроенный `lower()` в SQLite понижает только латиницу. На кириллице он
+    возвращает строку как есть, поэтому ключи «Ромашка» и «ромашка» не
+    совпадали, и одна компания превращалась в две карточки.
+    """
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.create_function("py_lower", 1, _py_lower, deterministic=True)
+    # Без таймаута фоновый сбор и интерфейс ловят «database is locked»:
+    # UI опрашивает прогон каждую секунду, пока идет запись.
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
 def init_db() -> None:
     with connect() as conn:
+        # WAL, а не delete: читатели не блокируют писателя. Прогон пишет
+        # карточки, интерфейс в это же время читает прогресс.
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
         _ensure_columns(conn)
         _backfill_run_source(conn)
         _backfill_dates(conn)
         _fix_evidence_urls(conn)
+
+
+_INTERRUPTED = "прогон прерван: процесс остановлен, не досчитав"
+
+
+def recover_interrupted_runs() -> int:
+    """Пометить прогоны, которые остались в running после падения процесса.
+
+    Блокировка прогона живет в памяти процесса. Процесс упал или его
+    перезапустили, блокировка исчезла, а строка в runs осталась running.
+    Интерфейс в этом случае опрашивает прогон без конца: статус никогда не
+    станет done, и человек видит вечный счетчик вместо результата.
+
+    Вызывается на старте приложения: в свежем процессе ни один прогон идти
+    не может, значит все running — наследие упавшего.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE runs SET status = 'error', finished_at = ?,"
+            " note = CASE WHEN note = '' THEN ? ELSE note || '; ' || ? END"
+            " WHERE status = 'running'",
+            (_now(), _INTERRUPTED, _INTERRUPTED),
+        )
+        return cur.rowcount
 
 
 def _fix_evidence_urls(conn: sqlite3.Connection) -> None:
@@ -1112,11 +1153,14 @@ def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], s
     return (removed, promoted)
 
 
-def base_overview() -> dict:
+def base_overview(ttl_days: int = 14) -> dict:
     """Что уже накоплено в базе — независимо от прогонов.
 
     Нужно, чтобы ответить на вопрос «сколько у нас есть на самом деле»,
     а не «сколько строк мы записали».
+
+    `ttl_days` приходит из конфига: цифра «свежих» не должна быть константой,
+    иначе при `ttl_days: 30` в интерфейсе останется четырнадцать дней.
     """
     with connect() as conn:
         # Компании считаются по названию, а не по строкам: каждый прогон пишет
@@ -1139,10 +1183,14 @@ def base_overview() -> dict:
             " FROM channels WHERE is_valid = 1 AND guessed = 0 AND strength = 1"
         ).fetchone()
         fresh = conn.execute(
-            "SELECT COUNT(DISTINCT lower(c.domain)) AS domains FROM companies c"
+            "SELECT COUNT(DISTINCT py_lower(c.domain)) AS domains FROM companies c"
             " JOIN runs r ON c.run_id = r.id"
             " WHERE r.status = 'done' AND c.domain <> ''"
-            "   AND r.created_at >= datetime('now', '-14 days')"
+            # localtime: created_at пишется локальным временем через _now(),
+            # а datetime('now') без флага отдает UTC. На UTC+5 граница окна
+            # сдвигалась на пять часов, и «свежих» могло стать на день больше.
+            "   AND r.created_at >= datetime('now', 'localtime', ?)",
+            (f"-{int(ttl_days)} days",),
         ).fetchone()
     return {
         "companies": row["companies"] or 0,
@@ -1229,6 +1277,40 @@ def _company_family(conn: sqlite3.Connection, company_ids: list[int]) -> dict[in
     if not ids:
         return {}
     return _family_core(conn, {i: i for i in ids})
+
+
+def _base_key(alias: str = "c") -> str:
+    """Ключ карточки в накопленной базе: ИНН, потом домен, потом название.
+
+    Раньше ключом был домен, и карточки без домена в базу не попадали вовсе:
+    заказчики ЕИС и компании из реестра ФНС сайта не имеют, это 92 процента
+    накопленного. Получалось, что система собирает по ИНН, а отдает по домену.
+
+    ИНН первым, потому что он один на юрлицо. Домен вторым: он бывает у двух
+    юрлиц одной группы. Название последним, как единственное, что остается
+    у компании без ИНН и без сайта.
+    """
+    return (
+        f"coalesce(nullif(trim({alias}.inn), ''),"
+        f" nullif(py_lower(trim({alias}.domain)), ''), py_lower({alias}.name))"
+    )
+
+
+def _key_family(conn: sqlite3.Connection, keys: list[str]) -> dict[str, dict]:
+    """Люди и каналы по ключу базы, со всех снимков, а не с последнего.
+
+    Работает так же, как `_domain_family`, но ключом может быть ИНН или
+    название: у компании без сайта другого ключа нет.
+    """
+    if not keys:
+        return {}
+    marks = ",".join("?" * len(keys))
+    expr = _base_key("c")
+    rows = conn.execute(
+        f"SELECT c.id, {expr} AS k FROM companies c WHERE {expr} IN ({marks})",
+        keys,
+    ).fetchall()
+    return _family_core(conn, {row["id"]: row["k"] for row in rows})
 
 
 def _family_core(conn: sqlite3.Connection, key_of: dict[int, object]) -> dict:
@@ -1381,15 +1463,16 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> li
             ).fetchall()
             family = _company_family(conn, [row["id"] for row in rows])
         else:
+            key = _base_key("c")
             rows = conn.execute(
-                "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
-                "       r.created_at"
+                f"SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
+                f"       {key} AS base_key, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
-                " WHERE r.status = 'done' AND c.domain <> ''"
-                # Оставляем только самый свежий снимок каждого домена.
+                " WHERE r.status = 'done'"
+                # Оставляем только самый свежий снимок каждой карточки.
                 "   AND NOT EXISTS ("
                 "     SELECT 1 FROM companies c2 JOIN runs r2 ON c2.run_id = r2.id"
-                "     WHERE lower(c2.domain) = lower(c.domain) AND r2.status = 'done'"
+                f"     WHERE {_base_key('c2')} = {key} AND r2.status = 'done'"
                 "       AND (r2.created_at > r.created_at"
                 "            OR (r2.created_at = r.created_at AND c2.id > c.id))"
                 "   )"
@@ -1397,13 +1480,13 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> li
                 " LIMIT ?",
                 (fetch,),
             ).fetchall()
-            domains = sorted({(row["domain"] or "").lower() for row in rows if row["domain"]})
-            family = _domain_family(conn, domains)
+            keys = sorted({row["base_key"] for row in rows if row["base_key"]})
+            family = _key_family(conn, keys)
 
     out: list[dict] = []
     for row in rows:
         domain = (row["domain"] or "").lower()
-        card = family.get(row["id"] if run_id else domain) or {
+        card = family.get(row["id"] if run_id else row["base_key"]) or {
             "people": [], "company_channels": []
         }
         people = card["people"]
@@ -1474,8 +1557,9 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
         if run_id:
             family = _company_family(conn, [c["id"] for c in companies])
         else:
-            domains = sorted({c["domain"].lower() for c in companies if c["domain"]})
-            family = _domain_family(conn, domains)
+            family = _key_family(
+                conn, sorted({c.get("base_key") or "" for c in companies if c.get("base_key")})
+            )
 
     def kind_map(channels) -> dict[str, str]:
         """Разложить каналы по видам.
@@ -1506,8 +1590,7 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
 
     rows: list[dict] = []
     for company in companies:
-        domain = company["domain"].lower()
-        card = family.get(company["id"] if run_id else domain) or {
+        card = family.get(company["id"] if run_id else company.get("base_key")) or {
             "people": [], "company_channels": [], "tier": {}, "checked_at": "", "label": "",
         }
         tier = card.get("tier") or {}
@@ -1525,6 +1608,9 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
             "tier": tier.get("tier_label", ""),
             "tier_hint": tier.get("tier_hint", ""),
             "priority": tier.get("priority", 0),
+            # Номер в файле остается машинным: выгрузку импортируют в CRM,
+            # а «+7 353 239-91-66» там не разбирается. Человеческий вид
+            # показывает таблица, она форматирует на своей стороне.
             "company_phone": company_kinds.get("phone", ""),
             "company_contacts": company_contacts,
             "status": card.get("label", ""),

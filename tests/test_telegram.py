@@ -86,7 +86,12 @@ def main() -> int:
     for value in ["info@aquadrenag.ru", "sales@hoff.ru", "cadr.t@yandex.ru",
                   "addonehr@mail.ru", "hr@stockmann.ru", "zakaz@ltk.ru"]:
         checks.append((f"{value} → общий", is_generic_email(value)))
-    for value in ["a.usanov@pereezd.ru", "petrov@nord-tex.ru", "director@miel.ru"]:
+    for value in ["a.usanov@pereezd.ru", "petrov@nord-tex.ru", "director@miel.ru",
+                  # Короткие маркеры pr и hr не должны ловить фамилии: раньше
+                  # prokhorov@ и hrustalev@ получали подпись «общий адрес»
+                  # и уходили вниз сортировки, хотя это личные ящики.
+                  "prokhorov@stroy.ru", "promyshlennikov@ural.ru",
+                  "hrustalev@nord.ru", "infotech@mail.ru"]:
         checks.append((f"{value} → личный", not is_generic_email(value)))
 
     print("\n[поиск людей: запрос без отчества]")

@@ -1435,11 +1435,24 @@ async function startRun(event, mode = "auto") {
   }
 }
 
+// Сколько раз опрашивать прогон, прежде чем сдаться. 1,5 секунды на тик,
+// то есть 20 минут: нормальный прогон на 50 компаний укладывается в минуту,
+// а зависший иначе крутил бы счетчик вечно.
+const MAX_POLL_TICKS = 800;
+
 function startPolling(runId) {
   if (state.pollTimer) clearInterval(state.pollTimer);
   $("progress").classList.remove("hidden");
   $("runBtn").disabled = true;
   if ($("baseBtn")) $("baseBtn").disabled = true;
+  let ticks = 0;
+
+  const stop = () => {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    $("runBtn").disabled = false;
+    if ($("baseBtn")) $("baseBtn").disabled = false;
+  };
 
   const tick = async () => {
     try {
@@ -1447,12 +1460,19 @@ function startPolling(runId) {
       renderRun(data.run, data.stats);
       $("progressText").textContent = data.run.note || "Работаю…";
 
-      if (data.run.status === "running") return;
+      if (data.run.status === "running") {
+        ticks += 1;
+        if (ticks >= MAX_POLL_TICKS) {
+          stop();
+          $("progressText").textContent =
+            "Прогон не отвечает больше 20 минут. Показываю последнее состояние, "
+            + "сбор остановлен. Запустите заново или откройте базу.";
+          return;
+        }
+        return;
+      }
 
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-      $("runBtn").disabled = false;
-      if ($("baseBtn")) $("baseBtn").disabled = false;
+      stop();
       $("progress").classList.add("hidden");
 
       if (data.run.status === "error") {
@@ -1462,10 +1482,7 @@ function startPolling(runId) {
       await loadLeads(runId);
       await loadBaseInfo();
     } catch (e) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-      $("runBtn").disabled = false;
-      if ($("baseBtn")) $("baseBtn").disabled = false;
+      stop();
       $("progressText").textContent = `Ошибка: ${e.message}`;
     }
   };

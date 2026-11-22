@@ -14,6 +14,9 @@ telegram.local.json
 webapp/data.sqlite3
 *.sqlite3
 *.sqlite3-journal
+# WAL: файлы появляются рядом с базой, пока сервер работает
+*.sqlite3-wal
+*.sqlite3-shm
 out/
 out_demo/
 out_hh/

@@ -150,10 +150,17 @@ def classify(people: list[dict], company_channels: list[dict],
         priority += int(round(5 * max(0.0, min(1.0, float(lead_score)))))
     priority = max(0, min(100, priority))
 
+    # Подсказка обязана совпадать с тем, что в counters. «Тёплой» компания
+    # становится и от корпоративного канала, когда людей не нашли вовсе, и
+    # тогда «ЛПР найден» в подсказке — обещание, которого нет.
+    hint = TIER_HINTS[tier]
+    if tier == "warm" and not has_person:
+        hint = "контакт компании есть, ЛПР не найден — заходить через reception"
+
     return {
         "tier": tier,
         "tier_label": TIER_LABELS[tier],
-        "tier_hint": TIER_HINTS[tier],
+        "tier_hint": hint,
         "tier_order": TIER_ORDER[tier],
         "priority": priority,
         "priority_reasons": reasons,

@@ -81,12 +81,21 @@ _GENERIC_MAILBOXES = (
 
 
 def is_generic_email(value: str) -> bool:
-    """`sales@company.ru` — да, `a.usanov@company.ru` — нет."""
+    """`sales@company.ru` — да, `a.usanov@company.ru` — нет.
+
+    Сравниваем локальную часть целиком, ее первый кусок по разделителю или
+    окончание. Проверку по началу строки убрали: она помечала общими личные
+    адреса, потому что `pr` и `hr` короткие. `prokhorov@`, `promyshlennikov@`
+    и `hrustalev@` начинаются с них, а `infotech@` с `info`, хотя это ящики
+    живых людей. Окончание оставили: `addonehr@` это почта отдела кадров.
+    """
     local = (value or "").split("@", 1)[0].lower()
-    return any(
-        local.startswith(marker) or local.endswith(marker)
-        for marker in _GENERIC_MAILBOXES
-    )
+    if not local:
+        return False
+    if local in _GENERIC_MAILBOXES or local.endswith(_GENERIC_MAILBOXES):
+        return True
+    head = re.split(r"[._\-+]", local, maxsplit=1)[0]
+    return head in _GENERIC_MAILBOXES
 
 
 def http_get(url: str, timeout: int = 12) -> requests.Response | None:

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 import csv
 import io
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
@@ -88,6 +89,9 @@ class RunRequest(BaseModel):
 @app.on_event("startup")
 def _startup() -> None:
     store.init_db()
+    # Прогон, переживший падение процесса, навсегда остается в running, и
+    # интерфейс опрашивает его бесконечно. В свежем процессе идти нечему.
+    store.recover_interrupted_runs()
 
 
 @app.get("/")
@@ -233,6 +237,28 @@ def lead(company_id: int) -> dict:
     return _attach_notice(data, _notice_index())
 
 
+def _attachment_name(query: str) -> str:
+    """Заголовок Content-Disposition для выгрузки.
+
+    Имя файла собирается из запроса, а запрос бывает кириллицей. Starlette
+    кодирует заголовки в latin-1, и на выгрузке по нише «клининг» ручка
+    падала с UnicodeEncodeError, отдавая 500 вместо файла. Поэтому в filename
+    идет ASCII-версия, а настоящее имя — в filename* по RFC 5987.
+    """
+    stem = query.strip().replace(" ", "-")[:40] or "all"
+    ascii_stem = "".join(
+        ch if ch.isascii() and (ch.isalnum() or ch in "-_") else "_" for ch in stem
+    ).strip("-_")
+    # Если в запросе только кириллица, от запасного имени остаются дефисы.
+    # Тогда нейтральное «export»: пустое имя браузер тоже поймет, но файл
+    # получит имя без единого признака того, что это выгрузка.
+    if not any(ch.isalnum() for ch in ascii_stem):
+        ascii_stem = "export"
+    name = f"base-{ascii_stem}.csv"
+    pretty = quote(f"base-{stem}.csv", safe="")
+    return f'attachment; filename="{name}"; filename*=UTF-8\'\'{pretty}'
+
+
 @app.get("/api/base")
 def base_state() -> dict:
     """Что уже накоплено в базе — без привязки к конкретному прогону.
@@ -240,9 +266,10 @@ def base_state() -> dict:
     Отвечает на вопрос «сколько у нас есть на самом деле»: строк в таблице
     компаний больше, чем компаний, потому что каждый прогон пишет свою.
     """
-    data = store.base_overview()
     base_cfg = (load_config().get("base") or {})
-    data["ttl_days"] = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
+    ttl_days = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
+    data = store.base_overview(ttl_days=ttl_days or 14)
+    data["ttl_days"] = ttl_days
     return data
 
 
@@ -306,11 +333,10 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: 
     for row in rows:
         writer.writerow([row.get(key, "") for key, _ in store.EXPORT_COLUMNS])
 
-    name = f"base-{query.strip().replace(' ', '-')[:40] or 'all'}.csv"
     return Response(
         content=buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        headers={"Content-Disposition": _attachment_name(query)},
     )
 
 

@@ -211,8 +211,13 @@ def main() -> int:
                    len(rows) == 1 and rows[0]["company"] == "Peleton"))
 
     rows = store.export_rows(limit=50)
-    checks.append(("накопленная база без домена заказчиков не показывает",
-                   all(r["company"] != "Дворец культуры" for r in rows)))
+    # Раньше база отдавала только компании с доменом, и заказчик из закупки
+    # в неё не попадал: домена у него нет по природе. Ключ карточки теперь
+    # ИНН, потом домен, потом название, поэтому в базе видны оба.
+    checks.append(("накопленная база видит заказчика без домена",
+                   any(r["company"] == "Дворец культуры" for r in rows)))
+    checks.append(("накопленная база видит компанию с доменом",
+                   any(r["company"] == "Peleton" for r in rows)))
 
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:

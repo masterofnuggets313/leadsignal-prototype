@@ -882,10 +882,12 @@ class Pipeline:
         channels.extend(self.companium_channels(company, channels))
 
         # Один и тот же аккаунт мог прийти и из подвала, и из телефона.
-        seen_values: set[str] = set()
+        # Ключ — вид и значение: `t.me/acme` и `vk.com/acme` это два разных
+        # канала, и раньше второй молча исчезал, потому что совпадало значение.
+        seen_values: set[tuple[str, str]] = set()
         unique_channels: list[Channel] = []
         for channel in channels:
-            key = channel.value.lower()
+            key = (channel.kind, channel.value.lower())
             if key in seen_values:
                 continue
             seen_values.add(key)
