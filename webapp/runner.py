@@ -159,6 +159,10 @@ def collect(
         # Откуда пришел пул. Нужно для итоговой строки: «ФНС» и «реестр МСП»
         # это разные источники с разными возможностями, и путать их нельзя.
         registry_label = "реестр"
+        # Что источник не смог. Реестр не умеет фильтровать по региону, ФНС
+        # упирается в капчу по IP. Оба факта должны попасть в итог, иначе
+        # человек решит, что территория соблюдена.
+        registry_note = ""
 
         if source == "list":
             csv_path = (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
@@ -296,6 +300,10 @@ def collect(
                     "Сайты не обхожу, контакты ищу по ИНН",
                 )
                 registry_label = "ФНС"
+                # Собрали не все страницы: сервис включил капчу по IP. Пусть
+                # это будет видно, а не выглядит как «компаний больше нет».
+                if found.notes:
+                    registry_note = " ".join(found.notes)
             else:
                 progress(run_id, "ФНС не ответил, беру реестр МСП")
                 niche_queries = rmsp.queries_for_niche(niche)
@@ -317,9 +325,13 @@ def collect(
                 progress(
                     run_id,
                     f"Реестр: {len(fallback.companies)} компаний. Сайты не обхожу, "
-                    "контакты ищу по ИНН…",
+                    "контакты ищу по ИНН",
                 )
                 registry_label = "реестр МСП"
+                # Реестр не умеет фильтровать по региону. Если он этого не
+                # сделал, человек должен увидеть это в итоге, а не догадаться
+                # по городам в карточках.
+                registry_note = " ".join(fallback.notes)
 
         elif source == "web":
             # Поиск компаний по нише и территории. Единственный источник,
@@ -506,6 +518,8 @@ def collect(
                 "Сайта и контактов в реестре нет, телефон появится только после "
                 "поиска сайта"
             )
+            if registry_note:
+                summary = f"{summary}. {registry_note}"
         else:
             summary = f"из базы: {reused_total}, собрано заново: {fresh_total}"
         finish_run(run_id, "done", summary)

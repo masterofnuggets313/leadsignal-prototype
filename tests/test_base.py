@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "webapp"))
 
 import store  # noqa: E402
 from leadgen.companies import ListSignal  # noqa: E402
+from leadgen.dadata import Party  # noqa: E402
 from leadgen.models import Channel, Evidence, Person, Resolution  # noqa: E402
 
 
@@ -283,6 +284,42 @@ def main() -> int:
                    overview["contacts"] == 0))
     checks.append(("вероятные посчитаны отдельно",
                    overview["contacts_probable"] == 2))
+
+    # Территория из ЕГРЮЛ. У компании из реестра ФНС сайта нет, город в сигнале
+    # это субъект, а точный адрес приходит только из ЕГРЮЛ. Если адрес ЕГРЮЛ не
+    # встанет первым в цепочке, карточка покажет область вместо города.
+    print("\n[адрес из ЕГРЮЛ сильнее сигнала]")
+    fresh_db()
+    addr_run = make_run(days_ago(1))
+    addr_signal = ListSignal(company="ПИК Клининг", area="Свердловская область",
+                             inn="6658582856")
+    party = Party(
+        inn="6658582856",
+        name='ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "ПИК КЛИНИНГ"',
+        status="ACTIVE",
+        director_name="Лисин Николай Алексеевич",
+        director_post="ГЕНЕРАЛЬНЫЙ ДИРЕКТОР",
+        address="620036, Свердловская обл, г Екатеринбург, ул Евгения Савкова, д 17Б",
+        city="Екатеринбург",
+        confirmed_by_inn=True,
+    )
+    addr_id = store.add_company(addr_run, addr_signal, None, party=party)
+    saved = store.get_lead(addr_id)
+    checks.append(("адрес взят из ЕГРЮЛ, а не из сигнала",
+                   saved["address"].startswith("620036")))
+    checks.append(("город Екатеринбург в адресе", "Екатеринбург" in saved["address"]))
+    checks.append(("ИНН сохранен", saved["inn"] == "6658582856"))
+    checks.append(("директор сохранен", saved["director_name"] == "Лисин Николай Алексеевич"))
+    checks.append(("статус сохранен", saved["legal_status"] == "ACTIVE"))
+    checks.append(("юрлицо подтверждено по ИНН", saved["entity_confirmed"] == 1))
+
+    without_party = store.add_company(
+        addr_run,
+        ListSignal(company="Без ЕГРЮЛ", area="Свердловская область"),
+        None,
+    )
+    checks.append(("без ЕГРЮЛ в адрес идет субъект из сигнала",
+                   store.get_lead(without_party)["address"] == "Свердловская область"))
 
     failed_checks = [name for name, ok in checks if not ok]
     for name, ok in checks:

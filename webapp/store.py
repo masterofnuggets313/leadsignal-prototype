@@ -309,10 +309,14 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 # У закупок адрес в извещении, у реестра МСП города в адресе
                 # нет вовсе, есть только cityname. Без этого fallback карточка
                 # из реестра оставалась без территории.
-                # Порядок: адрес профиля, потом адрес сигнала, потом город.
+                # Порядок: адрес из ЕГРЮЛ, адрес профиля, адрес сигнала, город.
+                # Адрес ЕГРЮЛ стоит первым, потому что он единственный полный:
+                # «620036, Свердловская обл, г Екатеринбург, ул ...». Из него
+                # разбирается и регион, и город.
                 # Проверять только `profile` мало: у компании из реестра профиль
                 # есть, но пустой, и город терялся.
-                ((profile.address if profile else "")
+                ((party.address if party else "")
+                 or (profile.address if profile else "")
                  or getattr(signal, "address", "")
                  or getattr(signal, "area", "")),
                 1 if (profile and profile.accredited_it) else 0,

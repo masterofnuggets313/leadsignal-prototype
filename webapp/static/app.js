@@ -167,8 +167,12 @@ async function init() {
   }
   await loadVerdicts();
   await loadBaseInfo();
+  // Ссылка на конкретный прогон: ?run=36. Нужна, чтобы показать выбранный
+  // прогон на встрече, не листая список, и чтобы снимок экрана снимался с
+  // того прогона, о котором идет речь.
+  const wanted = new URLSearchParams(location.search).get("run");
   try {
-    const data = await api("/api/runs/latest");
+    const data = wanted ? await api(`/api/runs/${encodeURIComponent(wanted)}`) : await api("/api/runs/latest");
     if (!data.run) {
       renderEmpty(
         "Данных пока нет",
@@ -1291,15 +1295,24 @@ async function openLead(companyId) {
 
   if (!notice && (lead.inn || lead.egrul_note)) {
     const statusClass = lead.legal_status === "ACTIVE" ? "ok-text" : "warn-text";
+    // ЕГРЮЛ отдает статус кодом, человеку нужен русский текст.
+    const statusText = {
+      ACTIVE: "действующая",
+      LIQUIDATING: "в ликвидации",
+      LIQUIDATED: "ликвидирована",
+      BANKRUPT: "банкротство",
+      REORGANIZING: "реорганизация",
+    }[lead.legal_status] || (lead.legal_status || "—").toLowerCase();
     parts.push(`
       <div class="block">
         <h3>Юридическое лицо</h3>
         <dl class="kv">
           <dt>ИНН${lead.entity_confirmed ? "" : " (по названию)"}</dt><dd>${escapeHtml(lead.inn || "не найден")}</dd>
           <dt>Название</dt><dd>${escapeHtml(lead.legal_name || "—")}</dd>
-          <dt>Статус</dt><dd><span class="${statusClass}">${escapeHtml(lead.legal_status || "—")}</span></dd>
+          <dt>Статус</dt><dd><span class="${statusClass}">${escapeHtml(statusText)}</span></dd>
           <dt>Директор</dt><dd>${escapeHtml(lead.director_name || "—")}${lead.director_post ? ` · ${escapeHtml(lead.director_post.toLowerCase())}` : ""}</dd>
-          <dt>Подтверждение</dt><dd>${lead.entity_confirmed ? "по ИНН с сайта" : "не подтверждено"}</dd>
+          <dt>Подтверждение</dt><dd>${lead.entity_confirmed ? "по ИНН" : "не подтверждено"}</dd>
+          ${lead.address ? `<dt>Адрес</dt><dd>${escapeHtml(lead.address)}</dd>` : ""}
         </dl>
         ${lead.egrul_note ? `<div class="notice" style="margin-top:10px">${escapeHtml(lead.egrul_note)}</div>` : ""}
       </div>`);

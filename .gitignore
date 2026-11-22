@@ -38,6 +38,7 @@ _ui*.log
 _pb*.py
 _pb*.html
 _pb*.json
+_pb*.png
 _t.log
 
 # Python
