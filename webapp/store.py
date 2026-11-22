@@ -306,11 +306,21 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 signal.sample_vacancy_url,
                 # У закупок профиля работодателя нет, но адрес заказчика есть в
                 # извещении. Без него у компании не было ни региона, ни города.
-                (profile.address if profile else getattr(signal, "address", "")),
+                # У закупок адрес в извещении, у реестра МСП города в адресе
+                # нет вовсе, есть только cityname. Без этого fallback карточка
+                # из реестра оставалась без территории.
+                # Порядок: адрес профиля, потом адрес сигнала, потом город.
+                # Проверять только `profile` мало: у компании из реестра профиль
+                # есть, но пустой, и город терялся.
+                ((profile.address if profile else "")
+                 or getattr(signal, "address", "")
+                 or getattr(signal, "area", "")),
                 1 if (profile and profile.accredited_it) else 0,
                 roles,
                 1 if profile else 0,
-                (party.inn if party else ""),
+                # ИНН из реестра МСП настоящий и приходит без ЕГРЮЛ. Терять его
+                # нельзя: это единственный идентификатор компании в карточке.
+                (party.inn if party else getattr(signal, "inn", "")),
                 (party.short_name or party.name) if party else "",
                 (party.status if party else ""),
                 (party.director_person if party else ""),

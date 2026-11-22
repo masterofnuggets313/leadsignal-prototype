@@ -29,9 +29,11 @@ from leadgen import tenders  # noqa: E402
 from leadgen.companies import load_list  # noqa: E402
 from leadgen import discovery  # noqa: E402
 from leadgen import rmsp  # noqa: E402
+from leadgen import fns  # noqa: E402
 from leadgen.regions import code_of as region_code_of  # noqa: E402
 from leadgen.orchestrator import build_plan  # noqa: E402
 from leadgen.verdicts import apply_to_resolution  # noqa: E402
+from leadgen.resolve import build_resolution  # noqa: E402
 from leadgen.pipeline import Pipeline, load_config  # noqa: E402
 from leadgen.models import Company  # noqa: E402
 
@@ -154,6 +156,10 @@ def collect(
             finish_run(run_id, "done", f"из базы: {len(rows)}, собрано заново: 0")
             return
 
+        # Откуда пришел пул. Нужно для итоговой строки: «ФНС» и «реестр МСП»
+        # это разные источники с разными возможностями, и путать их нельзя.
+        registry_label = "реестр"
+
         if source == "list":
             csv_path = (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
             pairs = load_list(csv_path)
@@ -251,10 +257,13 @@ def collect(
             return
 
         elif source == "msp":
-            # Официальный реестр МСП: ИНН, ОГРН, регион, город, ОКВЭД. Сайта и
-            # контактов там нет, но пул компаний настоящий, и дальше по ИНН
-            # работает ЕГРЮЛ. Это единственный проверенный способ найти широкий
-            # пул: публичные поисковики 22.11.2026 выдачу подменяют.
+            # Пул компаний из официальных данных ФНС, два прохода. Прозрачный
+            # бизнес умеет фильтровать по субъекту и по ОКВЭД и листать
+            # страницы: по Свердловской области и ОКВЭД 81.21 он отдает 183
+            # компании. Реестр МСП отдает только первые 10 записей по строке
+            # запроса и регион игнорирует, на «клининг» по Екатеринбургу
+            # присылал Майкоп. Поэтому основной источник первый, а реестр
+            # остается запасным на случай, если сервис не ответит.
             niche = (query or "").strip()
             if not niche:
                 finish_run(
@@ -263,30 +272,54 @@ def collect(
                     "для поиска в реестре нужна ниша или вид деятельности",
                 )
                 return
-            niche_queries = rmsp.queries_for_niche(niche)
+            region_code = region_code_of(region)
+            okveds = rmsp.okved_for(niche)
             progress(
                 run_id,
-                f"Реестр МСП: {len(niche_queries)} формулировок ниши «{niche}»…",
+                f"ФНС: ниша «{niche}», субъект: {region or 'не ограничен'}, "
+                f"ОКВЭД: {', '.join(okveds) or 'поиск по названию'}",
             )
-            found = rmsp.discover(
-                niche_queries,
+            found = fns.search_all(
+                region_code=region_code,
+                okveds=okveds,
+                query="" if okveds else niche,
                 limit=limit,
-                region_code=region_code_of(region),
-                city=city,
             )
-            if not found.companies:
-                finish_run(
-                    run_id,
-                    "error",
-                    "; ".join(found.notes) or "в реестре ничего не нашлось",
+            if found.companies:
+                picked = fns.to_pairs(found)
+                total_note = (
+                    f" из {found.total} по этому ОКВЭД" if found.total > len(found.companies) else ""
                 )
-                return
-            progress(
-                run_id,
-                f"Реестр: {len(found.companies)} компаний. Сайты не обхожу, "
-                "контакты ищу по ИНН…",
-            )
-            picked = rmsp.to_pairs(found)
+                progress(
+                    run_id,
+                    f"ФНС: {len(found.companies)} компаний{total_note}. "
+                    "Сайты не обхожу, контакты ищу по ИНН",
+                )
+                registry_label = "ФНС"
+            else:
+                progress(run_id, "ФНС не ответил, беру реестр МСП")
+                niche_queries = rmsp.queries_for_niche(niche)
+                fallback = rmsp.discover(
+                    niche_queries,
+                    limit=limit,
+                    region_code=region_code,
+                    city=city,
+                )
+                if not fallback.companies:
+                    finish_run(
+                        run_id,
+                        "error",
+                        "; ".join(found.notes + fallback.notes)
+                        or "в реестре ничего не нашлось",
+                    )
+                    return
+                picked = rmsp.to_pairs(fallback)
+                progress(
+                    run_id,
+                    f"Реестр: {len(fallback.companies)} компаний. Сайты не обхожу, "
+                    "контакты ищу по ИНН…",
+                )
+                registry_label = "реестр МСП"
 
         elif source == "web":
             # Поиск компаний по нише и территории. Единственный источник,
@@ -349,6 +382,11 @@ def collect(
         # двух чисел нельзя ответить на вопрос «а зачем мы вообще гоняем».
         reused_total = 0
         fresh_total = 0
+        # Сколько карточек записано всего и сколько из них с человеком. Итог
+        # «из базы 0, собрано заново 0» на реестре МСП врал: карточки есть, но
+        # контактов в них нет, и старый счетчик их не видел.
+        saved_total = 0
+        people_total = 0
 
         for index, (signal, profile) in enumerate(picked, start=1):
             progress(
@@ -359,7 +397,37 @@ def collect(
                 profile = employer_profile(signal.employer_id)
 
             if not profile or not profile.domain:
-                add_company(run_id, signal, profile)
+                # Компания без сайта: у реестра ФНС домена нет вовсе. Но ЕГРЮЛ
+                # работает по ИНН, а ИНН здесь настоящий, поэтому директора
+                # можно получить и без сайта. Обход сайта, соцсети и Telegram
+                # при этом пропускаются: искать там нечего, а запросы платные.
+                company = Company(
+                    name=(profile.name if profile else signal.company),
+                    inn=getattr(signal, "inn", ""),
+                    segment=(
+                        profile.industries[0]
+                        if profile and profile.industries
+                        else getattr(signal, "segment", "")
+                    ),
+                    city=getattr(signal, "area", ""),
+                )
+                people: list = []
+                if company.inn:
+                    people = pipeline.egrul.lookup(company)
+                company_id = add_company(
+                    run_id,
+                    signal,
+                    profile,
+                    party=pipeline.egrul.last_party,
+                    egrul_note=pipeline.egrul.last_note,
+                )
+                saved_total += 1
+                if people:
+                    resolution = build_resolution(company, people, cfg)
+                    apply_to_resolution(resolution, get_verdicts(), cfg)
+                    for person in [p for p in (resolution.person,) if p is not None]:
+                        add_person(company_id, person, resolution)
+                    people_total += 1
                 continue
 
             company = Company(
@@ -381,6 +449,7 @@ def collect(
                     # их учитывать, иначе снятый канал вернётся через базу.
                     apply_verdicts_to_company(company_id, get_verdicts())
                     reused_total += 1
+                    saved_total += 1
                     progress(
                         run_id,
                         f"[{index}/{len(picked)}] {signal.company}: из базы, "
@@ -403,6 +472,7 @@ def collect(
                 continue
 
             fresh_total += 1
+            saved_total += 1
 
             # Ручные решения человека сильнее автоматики: «не тот» убираем,
             # «тот» поднимаем до подтверждённого. Без этого тёзки всплывали
@@ -424,14 +494,21 @@ def collect(
             people = [p for p in (resolution.person,) if p is not None]
             for person in people:
                 add_person(company_id, person, resolution)
+            people_total += len(people)
 
-        finish_run(
-            run_id,
-            "done",
-            # Итог прогона должен говорить, откуда взялись контакты: иначе
-            # «быстро» и «пусто» выглядят одинаково.
-            f"из базы: {reused_total}, собрано заново: {fresh_total}",
-        )
+        # Итог прогона должен говорить, откуда взялись контакты: иначе
+        # «быстро» и «пусто» выглядят одинаково. Для реестра отдельная строка:
+        # там важны найденные компании и честный ноль контактов, а не то,
+        # сколько карточек пришло из базы.
+        if source == "msp":
+            summary = (
+                f"{registry_label}: {saved_total} компаний, с человеком: {people_total}. "
+                "Сайта и контактов в реестре нет, телефон появится только после "
+                "поиска сайта"
+            )
+        else:
+            summary = f"из базы: {reused_total}, собрано заново: {fresh_total}"
+        finish_run(run_id, "done", summary)
     except HhError as exc:
         finish_run(run_id, "error", f"hh: {exc}")
     except Exception as exc:  # noqa: BLE001

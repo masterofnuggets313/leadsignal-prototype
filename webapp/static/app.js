@@ -54,6 +54,8 @@ const state = {
   geo: { regions: [], cities: {} },
   lastRun: null,
   lastStats: null,
+  // Разобранный портрет клиента. Нужен кнопке «Подставить отрасль».
+  icp: null,
 };
 
 /* Температура лида. Подписи совпадают с leadgen/tier.py: если разойдутся,
@@ -1486,6 +1488,9 @@ function applySourceToForm(tender) {
       if ($("pages")) $("pages").disabled = false;
     }
   }
+  // Реестр ФНС сам решает глубину по числу найденных компаний,
+  // поэтому выбор «сколько страниц hh» к нему не относится.
+  if (state.source === "msp" && $("pages")) $("pages").disabled = true;
   syncAreaFromRegion();
 }
 
@@ -1511,6 +1516,77 @@ if ($("sourceChips")) {
       loadGeo();
     });
   }
+}
+
+// --- Портрет клиента -------------------------------------------------------
+//
+// Разбор описания продукта. Человек видит, из чего взялись отрасли и роли, и
+// может поправить текст: правила читаемы, поэтому недоверие лечится правкой,
+// а не повторным запуском.
+
+function icpTags(list) {
+  if (!list || !list.length) return '<span class="icp-empty">не распознано</span>';
+  return list.map((item) => `<span class="icp-tag">${escapeHtml(String(item))}</span>`).join("");
+}
+
+function renderIcp(view) {
+  state.icp = view;
+  const out = $("icpOut");
+  if (!out) return;
+  const rows = [
+    ["Отрасли", icpTags(view.industries)],
+    ["Размер", escapeHtml(view.size_title || "любой размер")],
+    ["Кому звонить", icpTags(view.roles)],
+    ["Боли", icpTags(view.pains)],
+    ["Поводы", icpTags(view.triggers)],
+    ["Не берем", icpTags(view.stops)],
+    ["Запросы", icpTags(view.queries)],
+  ];
+  out.innerHTML =
+    `<dl>${rows.map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`).join("")}</dl>` +
+    (view.notes && view.notes.length
+      ? `<div class="icp-note">${view.notes.map(escapeHtml).join("; ")}</div>`
+      : "");
+  out.classList.remove("hidden");
+  const apply = $("icpApply");
+  if (apply) apply.classList.toggle("hidden", !(view.terms && view.terms.length));
+}
+
+if ($("icpBtn")) {
+  $("icpBtn").addEventListener("click", async () => {
+    const text = ($("icpText") ? $("icpText").value : "").trim();
+    const out = $("icpOut");
+    if (!text) {
+      if (out) {
+        out.classList.remove("hidden");
+        out.innerHTML = '<div class="icp-note">Опишите продукт: что продаете и кому.</div>';
+      }
+      return;
+    }
+    try {
+      const view = await api("/api/icp", {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      });
+      renderIcp(view);
+    } catch (err) {
+      if (out) {
+        out.classList.remove("hidden");
+        out.innerHTML = `<div class="icp-note">Не удалось разобрать: ${escapeHtml(String(err.message || err))}</div>`;
+      }
+    }
+  });
+}
+
+if ($("icpApply")) {
+  $("icpApply").addEventListener("click", () => {
+    const term = state.icp && state.icp.terms && state.icp.terms[0];
+    if (!term) return;
+    // Отрасль подставляется в поиск, а источник переключается на реестр:
+    // именно он ищет компании по короткому слову и отдает ИНН.
+    if ($("query")) $("query").value = term;
+    setSource("msp");
+  });
 }
 
 if ($("collectChips")) {

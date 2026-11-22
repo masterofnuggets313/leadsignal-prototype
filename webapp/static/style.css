@@ -135,6 +135,60 @@ body {
 .s-adv summary:hover { color: var(--text); }
 .s-adv .s-row { margin-top: 10px; }
 
+/* Портрет клиента. Блок раскрывается под формой: на главном экране он не
+   нужен каждый раз, но когда нужен, человек видит, из чего взялись отрасли
+   и роли, и может поправить текст. */
+.icp-body { margin-top: 10px; }
+.icp-hint {
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 8px;
+  max-width: 720px;
+}
+.icp-body textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.icp-body textarea:focus { outline: none; border-color: var(--accent, #4aa3ff); }
+.icp-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.icp-out {
+  margin-top: 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--panel-2);
+}
+.icp-out dl {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 6px 14px;
+  margin: 0;
+  font-size: 13px;
+}
+.icp-out dt { color: var(--dim); }
+.icp-out dd { margin: 0; color: var(--text); }
+.icp-out .icp-tag {
+  display: inline-block;
+  background: var(--panel);
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  padding: 2px 9px;
+  margin: 0 4px 4px 0;
+  font-size: 12px;
+}
+.icp-out .icp-note { color: var(--warn, #d9a441); font-size: 12px; margin-top: 8px; }
+.icp-out .icp-empty { color: var(--dim); font-size: 12px; font-style: italic; }
+
 /* Чипы выбора источника и состава данных. */
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip-btn {

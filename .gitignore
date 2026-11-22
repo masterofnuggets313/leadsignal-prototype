@@ -29,6 +29,17 @@ server.log
 .tmp/
 *.tgz
 
+# Кэш ответов ФНС: ИНН и названия реальных компаний, к тому же он пересоздается
+data/cache/
+# Черновики проверок интерфейса и разведки источников
+_ui*.py
+_ui*.png
+_ui*.log
+_pb*.py
+_pb*.html
+_pb*.json
+_t.log
+
 # Python
 __pycache__/
 *.py[cod]
@@ -40,3 +51,4 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+*.bak*
