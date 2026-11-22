@@ -176,6 +176,7 @@ def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
         _ensure_columns(conn)
+        _backfill_run_source(conn)
         _backfill_dates(conn)
         _fix_evidence_urls(conn)
 
@@ -234,6 +235,10 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
     пересоздавать её ради одной колонки нельзя.
     """
     additions = {
+        # Источник прогона. Без него карточка прогона не знает, откуда пришли
+        # компании, и интерфейс подсвечивает чип по умолчанию, а не тот,
+        # которым пользовались. На демонстрации это путает.
+        "runs": [("source", "TEXT DEFAULT ''")],
         "companies": [("reuse_note", "TEXT DEFAULT ''")],
         "channels": [
             ("found_at", "TEXT DEFAULT ''"),
@@ -251,16 +256,45 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
+def _backfill_run_source(conn: sqlite3.Connection) -> None:
+    """Заполнить источник у прогонов, сделанных до появления колонки.
+
+    Итоговая строка прогона начинается с названия источника, поэтому источник
+    восстанавливается по ней. Прогоны без узнаваемого итога остаются пустыми:
+    угадывать источник хуже, чем не показывать его.
+    """
+    rows = conn.execute(
+        "SELECT id, note FROM runs WHERE source IS NULL OR source = ''"
+    ).fetchall()
+    for row in rows:
+        note = (row["note"] or "").strip().lower()
+        if note.startswith("фнс") or note.startswith("реестр"):
+            source = "msp"
+        elif note.startswith("закупки"):
+            source = "tenders"
+        elif note.startswith("вакансии"):
+            source = "hh"
+        elif note.startswith("из базы"):
+            source = "base"
+        elif note.startswith("список"):
+            source = "list"
+        else:
+            continue
+        conn.execute("UPDATE runs SET source = ? WHERE id = ?", (source, row["id"]))
+
+
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def create_run(query: str, area: str, pages: int, min_strength: str) -> int:
+def create_run(
+    query: str, area: str, pages: int, min_strength: str, source: str = ""
+) -> int:
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO runs (query, area, pages, min_strength, status, created_at)"
-            " VALUES (?, ?, ?, ?, 'running', ?)",
-            (query, area, pages, min_strength, _now()),
+            "INSERT INTO runs (query, area, pages, min_strength, source, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, 'running', ?)",
+            (query, area, pages, min_strength, source or "", _now()),
         )
         return int(cur.lastrowid)
 

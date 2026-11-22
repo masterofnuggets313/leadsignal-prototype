@@ -195,11 +195,23 @@ def collect(
                     if wanted in (n.niche or "").lower() or wanted in (n.subject or "").lower()
                 ]
                 if not picked_notices:
+                    # «строительство» и «строительные материалы» это одна тема,
+                    # но разные строки. Сравнение по корню спасает от отказа,
+                    # который человек читает как «система не умеет строительство».
+                    stem = wanted[:7] if len(wanted) > 7 else wanted
+                    picked_notices = [
+                        n for n in notices
+                        if stem in (n.niche or "").lower() or stem in (n.subject or "").lower()
+                    ]
+                if not picked_notices:
                     niches = sorted({n.niche for n in notices if n.niche})
                     finish_run(
                         run_id,
                         "error",
-                        f"в собранных закупках нет ниши «{query}». Есть: {', '.join(niches)}",
+                        f"в закупках нет ниши «{query}». Есть: {', '.join(niches)}. "
+                        "Закупки ищут только по собранным извещениям, это 112 штук. "
+                        "Для любой другой отрасли выберите источник «Реестр ФНС»: "
+                        "он ищет по виду деятельности и региону",
                     )
                     return
                 notices = picked_notices
@@ -224,7 +236,8 @@ def collect(
                     run_id,
                     "error",
                     f"в собранных закупках нет заказчиков: {where}. "
-                    f"Регионы в файле: {', '.join(regions[:8])}",
+                    f"Регионы в файле: {', '.join(regions[:8])}. "
+                    "Уберите регион в строке поиска, чтобы увидеть все",
                 )
                 return
             signals = tenders.to_signals(unique)[:limit]
@@ -555,6 +568,7 @@ def start_in_background(**kwargs) -> int:
             kwargs.get("area", "msk"),
             kwargs.get("pages", 3),
             kwargs.get("min_strength", "warm"),
+            source=kwargs.get("source") or "",
         )
     except Exception:
         _RUN_LOCK.release()

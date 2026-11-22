@@ -183,6 +183,10 @@ async function init() {
     }
     state.runId = data.run.id;
     renderRun(data.run, data.stats);
+    // Источник прогона важнее выбранного по умолчанию: иначе при открытии
+    // выдачи из закупок подсвечен реестр ФНС, и подсказка под полем говорит
+    // не про тот источник, которым собирали.
+    if (data.run.source) setSource(data.run.source);
     if (data.run.status === "running") {
       startPolling(data.run.id);
     } else {
