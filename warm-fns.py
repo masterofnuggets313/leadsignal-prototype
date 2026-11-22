@@ -83,7 +83,19 @@ def fetch(region, okved, page, size):
 jobs = json.loads(base64.b64decode('__JOBS_B64__').decode('utf-8'))
 out = []
 for job in jobs:
-    out.append(fetch(job['region'], job['okved'], job['page'], job['size']))
+    answer = None
+    # Сервис рвет соединение на длинной серии запросов. Один повтор спасает
+    # задание, а без него падал весь прогрев.
+    for attempt in range(3):
+        try:
+            answer = fetch(job['region'], job['okved'], job['page'], job['size'])
+            break
+        except Exception as exc:
+            if attempt == 2:
+                answer = {'error': '%s: %s' % (type(exc).__name__, str(exc)[:160])}
+            else:
+                time.sleep(2 + attempt * 2)
+    out.append(answer)
 print(json.dumps(out, ensure_ascii=False))
 """
 
@@ -152,7 +164,7 @@ def main(argv: list[str]) -> int:
                     answers = fetch_via_ssh(host, jobs)
                 except Exception as exc:  # noqa: BLE001
                     print(f"{region} / {niche}: {exc}")
-                    return 1
+                    continue
                 collected = 0
                 for okved, answer in zip(okveds, answers):
                     if answer.get("error"):
