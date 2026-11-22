@@ -19,39 +19,105 @@
 
 <section class="search">
   <form id="searchForm">
-    <input type="text" id="query" value="руководитель отдела продаж"
-           placeholder="Кого ищем — роль, функция, боль" autocomplete="off">
-    <select id="source" title="Откуда брать компании: вакансии, закупки, список или база">
-      <option value="">источник: как в конфиге</option>
-      <option value="hh">вакансии hh</option>
-      <option value="tenders">закупки ЕИС</option>
-      <option value="list">список компаний</option>
-      <option value="base">только из базы</option>
-    </select>
-    <select id="area">
-      <option value="msk" selected>Москва</option>
-      <option value="ru">Россия</option>
-    </select>
-    <select id="pages">
-      <option value="2">2 страницы</option>
-      <option value="3" selected>3 страницы</option>
-      <option value="5">5 страниц</option>
-    </select>
-    <select id="strength">
-      <option value="hot">только hot</option>
-      <option value="warm" selected>от warm</option>
-      <option value="weak">от weak</option>
-    </select>
-    <select id="limit">
-      <option value="5">5 компаний</option>
-      <option value="10" selected>10 компаний</option>
-      <option value="20">20 компаний</option>
-    </select>
-    <button type="submit" id="runBtn">Собрать</button>
-    <button type="button" id="baseBtn" class="ghost"
-            title="Показать то, что уже есть в базе по этому запросу. Внешние API не вызываются.">Из базы</button>
-    <button type="button" id="exportBtn" class="ghost"
-            title="Скачать базу ЛПР по этому запросу: ФИО, должность, телеграм, почта, соцсети. CSV для Excel.">Выгрузить CSV</button>
+    <div class="s-row">
+      <label class="s-field s-grow">
+        <span class="s-label">Кого ищем</span>
+        <input type="text" id="query"
+               placeholder="Ниша или должность: клининг, коммерческий директор"
+               autocomplete="off">
+      </label>
+      <label class="s-field">
+        <span class="s-label">Регион</span>
+        <select id="region"><option value="">Все регионы</option></select>
+      </label>
+      <label class="s-field">
+        <span class="s-label">Город</span>
+        <select id="city"><option value="">Все города</option></select>
+      </label>
+      <button type="submit" id="runBtn" class="s-go">Найти</button>
+    </div>
+
+    <div class="s-row s-row-2">
+      <div class="s-field">
+        <span class="s-label">Что искать</span>
+        <div class="chips" id="sourceChips">
+          <button type="button" class="chip-btn" data-source="tenders"
+                  title="Извещения ЕИС: заказчик сам публикует ФИО, почту и телефон ответственного лица">
+            Закупки ЕИС
+          </button>
+          <button type="button" class="chip-btn" data-source="hh"
+                  title="Вакансии и сайты: кто нанимает, контакты с сайта компании">
+            Вакансии и сайты
+          </button>
+          <button type="button" class="chip-btn" data-source="list"
+                  title="Свой список названий компаний из файла">
+            Список компаний
+          </button>
+          <button type="button" class="chip-btn" data-source="base"
+                  title="Только то, что уже собрано. Внешние сервисы не вызываются">
+            Из базы
+          </button>
+        </div>
+      </div>
+      <div class="s-field">
+        <span class="s-label">Что собрать</span>
+        <div class="chips" id="collectChips">
+          <label class="chip-check" title="ФИО и должность человека, к которому идем">
+            <input type="checkbox" data-collect="person" checked> ЛПР
+          </label>
+          <label class="chip-check" title="Рабочая почта, у каждой отметка проверки">
+            <input type="checkbox" data-collect="email" checked> Почта
+          </label>
+          <label class="chip-check" title="Телефон и его владелец: человек или компания">
+            <input type="checkbox" data-collect="phone" checked> Телефон
+          </label>
+          <label class="chip-check" title="Telegram, VK и другие публичные профили">
+            <input type="checkbox" data-collect="messenger" checked> Мессенджеры
+          </label>
+          <label class="chip-check" title="Цена и срок закупки: бюджет и повод для звонка">
+            <input type="checkbox" data-collect="deal" checked> Цена и срок
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <details class="s-adv">
+      <summary>Настройки сбора</summary>
+      <div class="s-row">
+        <select id="source" title="Откуда брать компании: вакансии, закупки, список или база">
+          <option value="">источник: как в конфиге</option>
+          <option value="hh">вакансии hh</option>
+          <option value="tenders">закупки ЕИС</option>
+          <option value="list">список компаний</option>
+          <option value="base">только из базы</option>
+        </select>
+        <select id="area">
+          <option value="msk" selected>Москва</option>
+          <option value="ru">Россия</option>
+        </select>
+        <select id="pages">
+          <option value="2">2 страницы</option>
+          <option value="3" selected>3 страницы</option>
+          <option value="5">5 страниц</option>
+        </select>
+        <select id="strength">
+          <option value="hot">только hot</option>
+          <option value="warm" selected>от warm</option>
+          <option value="weak">от weak</option>
+        </select>
+        <select id="limit">
+          <option value="5">5 компаний</option>
+          <option value="10">10 компаний</option>
+          <option value="20">20 компаний</option>
+          <option value="100">100 компаний</option>
+          <option value="200" selected>200 компаний</option>
+        </select>
+        <button type="button" id="baseBtn" class="ghost"
+                title="Показать то, что уже есть в базе по этому запросу. Внешние API не вызываются.">Из базы</button>
+        <button type="button" id="exportBtn" class="ghost"
+                title="Скачать то, что на экране: ФИО, должность, телеграм, почта, соцсети. CSV для Excel.">Выгрузить CSV</button>
+      </div>
+    </details>
   </form>
   <div id="progress" class="progress hidden">
     <span class="spinner"></span>
@@ -76,9 +142,9 @@
         <th>Компания</th>
         <th id="thSignal">Сигнал</th>
         <th id="thHiring">Найм</th>
-        <th>ЛПР</th>
-        <th>Score</th>
-        <th>Канал</th>
+        <th id="thPerson">ЛПР</th>
+        <th id="thScore">Score</th>
+        <th id="thChannel">Канал</th>
         <th>Статус</th>
       </tr>
     </thead>

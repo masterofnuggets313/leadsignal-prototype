@@ -81,11 +81,97 @@ body {
   padding: 20px 24px 0;
 }
 
-.search form {
+/* Поисковая панель: два ряда с подписями вместо одной строки селектов.
+   Человек должен прочитать, что от него хотят, а не разбирать «от warm». */
+.search form { display: block; }
+.s-row {
   display: flex;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
+  align-items: flex-end;
+}
+.s-row + .s-row { margin-top: 14px; }
+.s-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 0 1 auto; }
+.s-grow { flex: 1 1 340px; }
+.s-label {
+  font-size: 11px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--dim);
+  flex: none;
+}
+/* В колонке flex-basis работает по высоте, поэтому общий стиль полей
+   (flex: 1 1 280px) растягивал поле ввода на 200 пикселей вниз. Селектор
+   с двумя классами, чтобы перебить правило ниже по файлу. */
+.search .s-field input[type="text"],
+.search .s-field select {
+  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+  height: 40px;
+}
+.s-row-2 .s-field { flex: 1 1 380px; }
+.s-go {
+  height: 40px;
+  padding: 0 26px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: #08101f;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.s-go:hover { filter: brightness(1.08); }
+.s-go:disabled { opacity: .6; cursor: default; }
+.s-adv { margin-top: 14px; }
+.s-adv summary {
+  cursor: pointer;
+  color: var(--dim);
+  font-size: 12px;
+  padding: 4px 0;
+}
+.s-adv summary:hover { color: var(--text); }
+.s-adv .s-row { margin-top: 10px; }
+
+/* Чипы выбора источника и состава данных. */
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip-btn {
+  background: var(--panel-2);
+  color: var(--muted);
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.chip-btn:hover { color: var(--text); border-color: var(--dim); }
+.chip-btn.active { color: var(--text); border-color: var(--accent); background: var(--accent-dim); }
+.chip-check {
+  display: inline-flex;
   align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.chip-check:has(input:checked) { color: var(--text); border-color: var(--accent); background: var(--accent-dim); }
+.chip-check input { accent-color: var(--accent); margin: 0; }
+
+/* Колонки, которые скрываются, если данные не заказаны. */
+table.hide-person .person-cell, table.hide-person #thPerson,
+table.hide-channel .channel-cell, table.hide-channel #thChannel,
+table.hide-deal .deal-cell, table.hide-deal #thHiring { display: none; }
+
+/* Форма больше не одна строка селектов: раскладку задают ряды внутри. */
+.search form#searchForm {
+  display: block;
 }
 
 .search input[type="text"] {

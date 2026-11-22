@@ -42,10 +42,16 @@ const state = {
   // текстовый поиск добавлены потому, что база закупок собирается по всей
   // стране, и обзвон всегда идет по территориям, а не целиком.
   filters: { tier: "all", kind: "all", confirmed: false, multi: false, region: "all", text: "" },
+  // Что клиент заказал собрать. Влияет на колонки таблицы и на выгрузку:
+  // если телефоны не нужны, колонка не мозолит глаза.
+  collect: { person: true, email: true, phone: true, messenger: true, deal: true },
   // Строка поиска подставляется один раз, по загруженному прогону.
   querySynced: false,
   // Прогон по закупкам: считается по-другому и подписывается иначе.
   isTender: false,
+  // Выбранный источник и справочник регионов для формы.
+  source: "tenders",
+  geo: { regions: [], cities: {} },
   lastRun: null,
   lastStats: null,
 };
@@ -96,6 +102,59 @@ async function api(path, options) {
     throw new Error(`${res.status}: ${text.slice(0, 200)}`);
   }
   return res.json();
+}
+
+/* Регионы и города для формы. Список отдает сервер по собранным извещениям:
+   показывать субъекты, которых в базе нет, значит обещать пустой результат. */
+async function loadGeo() {
+  const region = $("region");
+  if (!region) return;
+  try {
+    state.geo = await api("/api/geo");
+  } catch (e) {
+    return;
+  }
+  const keep = region.value;
+  region.innerHTML =
+    '<option value="">Все регионы</option>' +
+    state.geo.regions
+      .map((r) => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`)
+      .join("");
+  if (keep && state.geo.regions.includes(keep)) region.value = keep;
+  fillCities();
+}
+
+function fillCities() {
+  const region = $("region");
+  const city = $("city");
+  if (!city) return;
+  const list = (state.geo.cities || {})[region ? region.value : ""] || [];
+  const keep = city.value;
+  city.innerHTML =
+    '<option value="">Все города</option>' +
+    list.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+  city.disabled = !list.length;
+  if (keep && list.includes(keep)) city.value = keep;
+}
+
+// hh понимает только «Москва или вся Россия», поэтому для него выбор региона
+// сводится к этим двум. Для закупок регион и город уходят отдельными полями.
+function syncAreaFromRegion() {
+  const region = $("region");
+  const area = $("area");
+  if (!area) return;
+  const value = region ? region.value : "";
+  const moscow = value === "Москва" || value === "Московская область";
+  area.value = moscow ? "msk" : "ru";
+}
+
+function applyCollect() {
+  const table = $("leadsTable");
+  if (!table) return;
+  const c = state.collect;
+  table.classList.toggle("hide-person", !c.person);
+  table.classList.toggle("hide-channel", !c.email && !c.phone && !c.messenger);
+  table.classList.toggle("hide-deal", !c.deal);
 }
 
 async function init() {
@@ -367,7 +426,8 @@ async function loadLeads(runId) {
     // Форма сбора должна показывать то, что реально открыто на экране. Иначе
     // вверху стоит «Москва», а в таблице заказчики из 43 регионов, и это
     // выглядит как сломанный фильтр.
-    applySourceToForm(tender);
+    if (tender) setSource("tenders");
+    else applySourceToForm(false);
     if (state.lastRun) renderRun(state.lastRun, state.lastStats);
     if (tender) {
       const box = $("precision");
@@ -794,7 +854,7 @@ function renderTable() {
             ? "заказчик из извещения ЕИС: бюджет опубликован, контакты ответственного лица открыты"
             : STRENGTH_HINT[strength] || ""
         )}">${STRENGTH_LABEL[strength] || strength}</span></td>
-        <td class="num">
+        <td class="num deal-cell">
           ${
             strength === "tender" && lead.notice
               ? `${moneyText(lead.notice.price)}<div class="sub">цена закупки</div>`
@@ -804,7 +864,7 @@ function renderTable() {
               : '<span class="muted" title="компании взяты из списка — данных о найме нет">—</span>'
           }
         </td>
-        <td>
+        <td class="person-cell">
           ${lead.person ? escapeHtml(lead.person) : '<span class="muted">не найден</span>'}
           ${lead.egrul_evidence ? '<span class="tag">ЕГРЮЛ</span>' : ""}
           ${lead.arbiter_verdict
@@ -823,7 +883,7 @@ function renderTable() {
                </div>`
             : '<span class="muted">—</span>'}
         </td>
-        <td>${channelCell(lead)}</td>
+        <td class="channel-cell">${channelCell(lead)}</td>
         <td>
           <select class="status-select" data-id="${lead.id}">${statusOptions}</select>
         </td>
@@ -1288,11 +1348,13 @@ async function startRun(event, mode = "auto") {
   const payload = {
     query: $("query").value.trim(),
     area: $("area").value,
+    region: $("region") ? $("region").value : "",
+    city: $("city") ? $("city").value : "",
     pages: Number($("pages").value),
     min_strength: $("strength").value,
     limit: Number($("limit").value),
     mode,
-    source: $("source") ? $("source").value : "",
+    source: state.source || ($("source") ? $("source").value : ""),
   };
   // Для закупок пустой запрос допустим: это «все ниши».
   const needQuery = payload.source !== "tenders";
@@ -1407,33 +1469,75 @@ function escapeHtml(value) {
 $("searchForm").addEventListener("submit", startRun);
 
 // Для закупок выбор территории значит другое: не «где искать вакансии», а
-// «откуда заказчики». Поэтому при переключении источника подписи меняются,
-// иначе человек выбирает Москву, а получает Дагестан и не понимает почему.
+// «откуда заказчики». Поэтому при смене источника подписи меняются, иначе
+// человек выбирает Москву, а получает Дагестан и не понимает почему.
 function applySourceToForm(tender) {
   const area = $("area");
-  if (!area) return;
-  const source = $("source");
-  if (source && tender && source.value !== "tenders") source.value = "tenders";
-  const msk = area.querySelector('option[value="msk"]');
-  const ru = area.querySelector('option[value="ru"]');
-  if (tender) {
-    if (msk) msk.textContent = "Москва и область";
-    if (ru) ru.textContent = "Все регионы";
-    area.value = "ru";
-    if ($("pages")) $("pages").disabled = true;
-  } else {
-    if (msk) msk.textContent = "Москва";
-    if (ru) ru.textContent = "Россия";
-    area.value = "msk";
-    if ($("pages")) $("pages").disabled = false;
+  if (area) {
+    const msk = area.querySelector('option[value="msk"]');
+    const ru = area.querySelector('option[value="ru"]');
+    if (tender) {
+      if (msk) msk.textContent = "Москва и область";
+      if (ru) ru.textContent = "Все регионы";
+      if ($("pages")) $("pages").disabled = true;
+    } else {
+      if (msk) msk.textContent = "Москва";
+      if (ru) ru.textContent = "Россия";
+      if ($("pages")) $("pages").disabled = false;
+    }
+  }
+  syncAreaFromRegion();
+}
+
+function setSource(value) {
+  state.source = value;
+  const select = $("source");
+  if (select) select.value = value;
+  const box = $("sourceChips");
+  if (box) {
+    for (const button of box.querySelectorAll("[data-source]")) {
+      button.classList.toggle("active", button.dataset.source === value);
+    }
+  }
+  applySourceToForm(value === "tenders");
+}
+
+$("searchForm").addEventListener("submit", startRun);
+
+if ($("sourceChips")) {
+  for (const button of $("sourceChips").querySelectorAll("[data-source]")) {
+    button.addEventListener("click", () => {
+      setSource(button.dataset.source);
+      loadGeo();
+    });
   }
 }
 
-if ($("source")) {
-  const syncArea = () => applySourceToForm($("source").value === "tenders");
-  $("source").addEventListener("change", syncArea);
-  syncArea();
+if ($("collectChips")) {
+  const box = $("collectChips");
+  for (const input of box.querySelectorAll("[data-collect]")) {
+    state.collect[input.dataset.collect] = input.checked;
+    input.addEventListener("change", () => {
+      state.collect[input.dataset.collect] = input.checked;
+      applyCollect();
+      renderTable();
+    });
+  }
 }
+
+if ($("region")) {
+  $("region").addEventListener("change", () => {
+    fillCities();
+    syncAreaFromRegion();
+  });
+}
+if ($("city")) {
+  $("city").addEventListener("change", syncAreaFromRegion);
+}
+
+applyCollect();
+setSource(state.source);
+loadGeo();
 if ($("baseBtn")) {
   // «Из базы» — не отправка формы, а отдельный режим: показать накопленное,
   // ничего не опрашивая. Поэтому event передаём вручную.

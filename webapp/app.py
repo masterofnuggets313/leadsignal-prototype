@@ -74,6 +74,11 @@ class RunRequest(BaseModel):
     # закупки не подмешивались в обычный поиск: раньше режим задавался только
     # строкой в config.yaml, и человек видел в выдаче не то, что искал.
     source: str = Field(default="", pattern="^(|hh|list|tenders|base)$")
+    # Территория отдельно от area: area это грубый выбор hh (Москва или вся
+    # Россия), а регион и город это то, что человек видит в форме. Для закупок
+    # они отбирают заказчиков по адресу из извещения.
+    region: str = Field(default="", max_length=120)
+    city: str = Field(default="", max_length=120)
 
 
 @app.on_event("startup")
@@ -122,6 +127,31 @@ def leads(run_id: int) -> list[dict]:
     return [_attach_notice(row, index) for row in rows]
 
 
+@app.get("/api/geo")
+def geo() -> dict:
+    """Регионы и города для формы поиска.
+
+    Список строится по собранным извещениям, а не по справочнику субъектов:
+    предлагать регион, которого в базе нет, значит обещать пустую выдачу.
+    """
+    cfg = load_config()
+    target = Path((cfg.get("sources") or {}).get("tenders_file") or "data/tenders.json")
+    if not target.is_absolute():
+        target = ROOT / target
+    regions: set[str] = set()
+    cities: dict[str, set[str]] = {}
+    for notice in tenders_mod.load(target):
+        if not notice.region:
+            continue
+        regions.add(notice.region)
+        if notice.city:
+            cities.setdefault(notice.region, set()).add(notice.city)
+    return {
+        "regions": sorted(regions),
+        "cities": {region: sorted(names) for region, names in sorted(cities.items())},
+    }
+
+
 @app.post("/api/runs")
 def start_run(payload: RunRequest) -> dict:
     try:
@@ -133,6 +163,8 @@ def start_run(payload: RunRequest) -> dict:
             limit=payload.limit,
             mode=payload.mode,
             source=payload.source,
+            region=payload.region,
+            city=payload.city,
         )
     except runner.RunBusy as exc:
         # 409, а не 500: это не сбой, а занятость. Клиент должен увидеть

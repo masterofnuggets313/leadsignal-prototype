@@ -83,6 +83,8 @@ def collect(
     depth: int = 40,
     mode: str = "auto",
     source: str = "",
+    region: str = "",
+    city: str = "",
 ) -> None:
     """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона.
 
@@ -169,25 +171,29 @@ def collect(
                     return
                 notices = picked_notices
             unique = tenders.unique_customers(notices)
-            # Регион сбора. Раньше выбор «Москва» применялся только к поиску
-            # вакансий, а закупки шли всей страной, и первая строка выдачи
-            # оказывалась из Дагестана при выбранной Москве. Молча подменять
-            # Москву всей страной нельзя: тогда фильтр опять врёт.
-            if area == "msk":
-                in_area = [
+            # Территория. Сначала точные регион и город из формы, потом грубый
+            # выбор hh. Раньше «Москва» применялась только к поиску вакансий, а
+            # закупки шли всей страной, и первая строка была из Дагестана.
+            # Молча подменять выбор всей страной нельзя: тогда фильтр врёт.
+            if region:
+                unique = [n for n in unique if n.region == region]
+            if city:
+                unique = [n for n in unique if n.city == city]
+            if not region and not city and area == "msk":
+                unique = [
                     n for n in unique
                     if (n.region or "").startswith(("Москва", "Московская"))
                 ]
-                if not in_area:
-                    regions = sorted({n.region for n in unique if n.region})
-                    finish_run(
-                        run_id,
-                        "error",
-                        "в собранных закупках нет заказчиков из Москвы и области. "
-                        f"Регионы в файле: {', '.join(regions[:8])}",
-                    )
-                    return
-                unique = in_area
+            if not unique:
+                where = city or region or ("Москва и область" if area == "msk" else "выбранный регион")
+                regions = sorted({n.region for n in notices if n.region})
+                finish_run(
+                    run_id,
+                    "error",
+                    f"в собранных закупках нет заказчиков: {where}. "
+                    f"Регионы в файле: {', '.join(regions[:8])}",
+                )
+                return
             signals = tenders.to_signals(unique)[:limit]
             progress(
                 run_id,
