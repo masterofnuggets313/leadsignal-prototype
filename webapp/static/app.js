@@ -16,6 +16,20 @@ const STRENGTH_LABEL = {
   "?": "?",
 };
 
+/* Подсказка к чипу сигнала. Без нее «закупка» в колонке «Сигнал» выглядит как
+   непонятная пометка: человек не знает ни откуда строка, ни что с ней делать. */
+const STRENGTH_HINT = {
+  hot: "много вакансий по роли-триггеру: команда растет, порядок отстает",
+  warm: "есть вакансии по роли-триггеру",
+  unverified: "вакансии есть, но проверить компанию не удалось",
+  weak: "единичные сигналы найма",
+  micro: "микрокомпания",
+  enterprise: "крупная компания",
+  agency: "агентство, а не работодатель",
+  list: "компания из готового списка, сигнала найма нет",
+  tender: "заказчик из извещения ЕИС: бюджет опубликован, контакты открыты",
+};
+
 const state = {
   runId: null,
   leads: [],
@@ -28,6 +42,10 @@ const state = {
   filters: { tier: "all", kind: "all", confirmed: false, multi: false },
   // Строка поиска подставляется один раз, по загруженному прогону.
   querySynced: false,
+  // Прогон по закупкам: считается по-другому и подписывается иначе.
+  isTender: false,
+  lastRun: null,
+  lastStats: null,
 };
 
 /* Температура лида. Подписи совпадают с leadgen/tier.py: если разойдутся,
@@ -117,6 +135,13 @@ function verdictKey(kind, value) {
 async function loadBaseInfo() {
   const box = $("baseInfo");
   if (!box) return;
+  // Строка «в базе» считает доменную базу переиспользования. У заказчиков из
+  // извещений домена нет, они в неё не попадают, и рядом с таблицей на 96 строк
+  // «18 компаний» выглядит как ошибка счёта.
+  if (state.isTender) {
+    box.classList.add("hidden");
+    return;
+  }
   try {
     const b = await api("/api/base");
     if (!b.domains) {
@@ -213,6 +238,14 @@ function evidenceItem(ev) {
 function renderPrecision(rows, summary) {
   const box = $("precision");
   if (!box) return;
+  // Точность по источникам считается по отметкам «тот или не тот» для почты и
+  // профилей. В прогоне по закупкам этих отметок нет, и блок показывал бы
+  // «адрес по шаблону 1» рядом с официальными извещениями.
+  if (state.isTender) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
   if (!rows.length) {
     box.classList.add("hidden");
     box.innerHTML = "";
@@ -314,14 +347,64 @@ async function refreshStats() {
 
 async function loadLeads(runId) {
   state.leads = await api(`/api/runs/${runId}/leads`);
+  // Признак закупок известен только по строкам: в самом прогоне источника нет.
+  // Запоминаем и перерисовываем верхнюю часть, иначе карточки статистики
+  // останутся от общего шаблона.
+  const tender = state.leads.some((lead) => (lead.strength || "") === "tender");
+  if ($("query")) {
+    $("query").placeholder = tender
+      ? "Ниша: клининг, мебель, охрана"
+      : "Кого ищем — роль, функция, боль";
+  }
+  if (tender) {
+    const base = $("baseInfo");
+    if (base) base.classList.add("hidden");
+  }
+  if (tender !== state.isTender) {
+    state.isTender = tender;
+    if (state.lastRun) renderRun(state.lastRun, state.lastStats);
+    if (tender) {
+      const box = $("precision");
+      if (box) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+      }
+    }
+  }
   renderTable();
+}
+
+/* Счётчики под закупки: что реально есть в извещениях. */
+function tenderStats(stats) {
+  const leads = state.leads || [];
+  const count = (test) => leads.filter(test).length;
+  const withEmail = count((lead) => (lead.notice || {}).email);
+  const withPhone = count((lead) => (lead.notice || {}).phone);
+  const withBoth = count((lead) => (lead.notice || {}).email && (lead.notice || {}).phone);
+  const niches = new Set(leads.map((lead) => (lead.notice || {}).niche).filter(Boolean));
+  const total = fmt(stats.companies);
+  const part = (value) => `${fmt(value)}<small> / ${total}</small>`;
+  return [
+    ["Заказчиков в прогоне", total],
+    ["С ФИО", part(stats.people)],
+    ["С почтой", leads.length ? part(withEmail) : "…"],
+    ["С телефоном", leads.length ? part(withPhone) : "…"],
+    ["Почта и телефон", leads.length ? part(withBoth) : "…"],
+    ["Ниш в прогоне", leads.length ? fmt(niches.size) : "…"],
+    ["Канал ЛПР ✓", fmt(stats.channels_confirmed)],
+    ["ЛПР выше порога", fmt(stats.confirmed_leads)],
+  ];
 }
 
 /* ---------------- отрисовка ---------------- */
 
 function renderRun(run, stats) {
+  state.lastRun = run;
+  state.lastStats = stats;
   const when = (run.created_at || "").replace("T", " ");
-  $("runLabel").textContent = `прогон #${run.id} · ${run.query} · ${when}`;
+  // Пустой запрос это не «ничего», а «все ниши»: у закупок так и собирают.
+  const scope = run.query || "все ниши";
+  $("runLabel").textContent = ["прогон #" + run.id, scope, when].filter(Boolean).join(" · ");
 
   // Показываем в строке поиска то, по чему собран этот прогон. Без этого поле
   // оставалось с текстом по умолчанию, а в таблице лежала выдача другого
@@ -329,10 +412,16 @@ function renderRun(run, stats) {
   // Синхронизация только при первом показе, чтобы не затирать ввод.
   if (!state.querySynced) {
     state.querySynced = true;
-    if ($("query") && run.query) $("query").value = run.query;
+    if ($("query")) $("query").value = run.query || "";
   }
 
-  const cells = [
+  // Закупки считаются по-другому. «С доменом 0 из 96» и «юрлицо по ИНН 0 из
+  // 96» для заказчиков из извещений читаются как провал, хотя домена у них нет
+  // по природе. Зато есть почта, телефон и ниша, и именно они тут важны.
+  const tender = !!state.isTender;
+  const tenderCells = tender ? tenderStats(stats) : null;
+
+  const cells = tenderCells || [
     ["Компаний с сигналом", fmt(stats.companies)],
     ["С доменом", `${fmt(stats.with_domain)}<small> / ${fmt(stats.companies)}</small>`],
     ["Юрлицо по ИНН", `${fmt(stats.entity_confirmed)}<small> / ${fmt(stats.companies)}</small>`],
@@ -540,6 +629,22 @@ function renderTable() {
 
   renderFilters();
   const rows = visibleLeads();
+
+  // Колонка «Найм» для закупок бессмысленна: у заказчика из извещения вакансий
+  // нет, зато есть бюджет. Меняем заголовок и подпись под таблицей, чтобы
+  // человек не искал, почему у всех прочерк.
+  const tenderRun = state.leads.some((lead) => (lead.strength || "") === "tender");
+  if ($("thHiring")) $("thHiring").textContent = tenderRun ? "Цена закупки" : "Найм";
+  if ($("sourceNote")) {
+    if (tenderRun) {
+      $("sourceNote").textContent =
+        "Источник: официальные извещения ЕИС по 44-ФЗ и 223-ФЗ. Заказчик сам публикует ответственное лицо, его почту и телефон. Найма в этих строках нет, поэтому вместо вакансий показана цена закупки.";
+      $("sourceNote").classList.remove("hidden");
+    } else {
+      $("sourceNote").classList.add("hidden");
+    }
+  }
+
   const total = $("fTotal");
   if (total) {
     total.textContent = rows.length === state.leads.length
@@ -576,12 +681,24 @@ function renderTable() {
               ? `<span class="tag reuse" title="${escapeHtml(lead.reuse_note)}">из базы</span>`
               : ""
           }</div>
-          <div class="co-domain">${escapeHtml(lead.domain || "домен не найден")}</div>
+          <div class="co-domain">${escapeHtml(
+            strength === "tender" && lead.notice
+              ? [lead.notice.niche, lead.notice.customer_inn ? `ИНН ${lead.notice.customer_inn}` : ""]
+                  .filter(Boolean)
+                  .join(" · ") || "заказчик ЕИС"
+              : lead.domain || "домен не найден"
+          )}</div>
         </td>
-        <td><span class="chip ${strength}">${STRENGTH_LABEL[strength] || strength}</span></td>
+        <td><span class="chip ${strength}" title="${escapeHtml(
+          strength === "tender"
+            ? "заказчик из извещения ЕИС: бюджет опубликован, контакты ответственного лица открыты"
+            : STRENGTH_HINT[strength] || ""
+        )}">${STRENGTH_LABEL[strength] || strength}</span></td>
         <td class="num">
           ${
-            hasHiring
+            strength === "tender" && lead.notice
+              ? `${moneyText(lead.notice.price)}<div class="sub">цена закупки</div>`
+              : hasHiring
               ? `${fmt(lead.trigger_vacancies)} <span class="sub">/ ${fmt(lead.total_open)}</span>
                  <div class="sub">${share === null || share === undefined ? "" : pct(share)}</div>`
               : '<span class="muted" title="компании взяты из списка — данных о найме нет">—</span>'
@@ -830,15 +947,22 @@ function contactsBlock(lead) {
   // без номера лид не продается, и клиент должен увидеть номер и его
   // принадлежность сразу, а не искать в списке каналов.
   const phoneOwner = lead.phone_owner || "";
+  // У заказчика из извещения номер не «личный» в бытовом смысле: его
+  // публикует сам заказчик как контакт ответственного лица. Называть его
+  // личным значит обещать больше, чем есть.
+  const tenderPhone = !!(lead.notice && lead.notice.reg_number);
+  const phoneLabel = tenderPhone
+    ? "телефон из извещения"
+    : phoneOwner === "личный"
+    ? "личный номер"
+    : "номер компании";
   const phoneLine = lead.phone
-    ? `<div class="phone-line${phoneOwner === "личный" ? " is-personal" : ""}">
+    ? `<div class="phone-line${phoneOwner === "личный" && !tenderPhone ? " is-personal" : ""}">
         <span class="phone-cap">Телефон</span>
         <a class="phone-num" href="tel:${escapeHtml(lead.phone)}">${escapeHtml(
           lead.phone_pretty || lead.phone
         )}</a>
-        <span class="phone-owner">${
-          phoneOwner === "личный" ? "личный номер" : "номер компании"
-        }</span>
+        <span class="phone-owner">${phoneLabel}</span>
       </div>`
     : `<div class="phone-line is-missing">
         <span class="phone-cap">Телефон</span>
@@ -863,7 +987,12 @@ function contactsBlock(lead) {
 async function openLead(companyId) {
   const lead = await api(`/api/leads/${companyId}`);
   $("dName").textContent = lead.name;
-  $("dDomain").textContent = lead.domain || "домен не найден";
+  $("dDomain").textContent =
+    lead.notice && lead.notice.reg_number
+      ? [lead.notice.niche, lead.notice.customer_inn ? `ИНН ${lead.notice.customer_inn}` : "заказчик ЕИС"]
+          .filter(Boolean)
+          .join(" · ")
+      : lead.domain || "домен не найден";
 
   const parts = [];
 
@@ -920,6 +1049,49 @@ async function openLead(companyId) {
       </div>`);
   }
 
+  const notice = lead.notice && lead.notice.reg_number ? lead.notice : null;
+  if (notice) {
+    // Заказчик из извещения: сигнала найма у него нет и быть не может, зато
+    // есть официальная публикация с бюджетом и названным человеком. Показывать
+    // здесь «0 вакансий» значит отвечать на вопрос, который никто не задавал.
+    const law = notice.law === "44" ? "44-ФЗ" : "223-ФЗ";
+    const who = notice.contact_person || lead.person || "";
+    parts.push(`
+      <div class="block">
+        <h3>Откуда этот лид</h3>
+        <dl class="kv">
+          <dt>Источник</dt><dd>извещение ЕИС, ${law}</dd>
+          <dt>Номер</dt><dd>${escapeHtml(notice.reg_number)}</dd>
+          <dt>Ниша сбора</dt><dd>${escapeHtml(notice.niche || "—")}</dd>
+          <dt>ИНН заказчика</dt><dd>${escapeHtml(notice.customer_inn || "в извещении не указан")}</dd>
+          <dt>Предмет</dt><dd>${escapeHtml(notice.subject || "—")}</dd>
+          <dt>Цена закупки</dt><dd>${moneyText(notice.price)}</dd>
+          <dt>Срок подачи</dt><dd>${escapeHtml(notice.deadline || "—")}</dd>
+        </dl>
+        <div class="notice" style="margin-top:10px">
+          Заказчик сам опубликовал ответственное лицо, его почту и телефон в
+          извещении. Это официальная публикация на zakupki.gov.ru, а не догадка
+          по шаблону адреса.
+        </div>
+        ${notice.url ? `<div style="margin-top:8px;font-size:13px"><a href="${notice.url}" target="_blank" rel="noopener">открыть извещение на zakupki.gov.ru</a></div>` : ""}
+      </div>`);
+
+    parts.push(`
+      <div class="block">
+        <h3>Кому звонить</h3>
+        <dl class="kv">
+          <dt>Человек</dt><dd>${escapeHtml(who || "не указан")}</dd>
+          <dt>Роль</dt><dd>${escapeHtml(lead.role || "ответственное лицо по закупке")}</dd>
+          <dt>Почта</dt><dd>${notice.email ? `<a href="mailto:${escapeHtml(notice.email)}">${escapeHtml(notice.email)}</a>` : "—"}</dd>
+          <dt>Телефон</dt><dd>${notice.phone ? prettyPhone(notice.phone) : "—"}</dd>
+        </dl>
+        <div class="notice" style="margin-top:10px">
+          Повод для первого касания: закупка №${escapeHtml(notice.reg_number)}${
+            notice.deadline ? `, срок подачи ${escapeHtml(notice.deadline)}` : ""
+          }. Начинать разговор с предмета закупки, а не с презентации продукта.
+        </div>
+      </div>`);
+  } else {
   parts.push(`
     <div class="block">
       <h3>Сигнал найма</h3>
@@ -933,9 +1105,16 @@ async function openLead(companyId) {
         <dt>Рейтинг hh</dt><dd>${lead.rating ? `${lead.rating} (${lead.rating_count} отзывов)` : "—"}</dd>
       </dl>
     </div>`);
+  }
 
   const links = [];
-  if (lead.vacancy_url) links.push(`<a href="${lead.vacancy_url}" target="_blank" rel="noopener">вакансия-триггер</a>`);
+  if (lead.vacancy_url) {
+    links.push(
+      `<a href="${lead.vacancy_url}" target="_blank" rel="noopener">${
+        notice ? "извещение на zakupki.gov.ru" : "вакансия-триггер"
+      }</a>`
+    );
+  }
   if (lead.site_url) links.push(`<a href="${lead.site_url}" target="_blank" rel="noopener">страница работодателя</a>`);
   if (lead.domain) links.push(`<a href="https://${lead.domain}" target="_blank" rel="noopener">${escapeHtml(lead.domain)}</a>`);
   // Прямой карточки юрлица по ИНН не существует: `https://dadata.ru/<ИНН>`
@@ -946,7 +1125,7 @@ async function openLead(companyId) {
     parts.push(`<div class="block"><h3>Ссылки</h3><div style="font-size:13px;display:flex;gap:14px;flex-wrap:wrap">${links.join("")}</div></div>`);
   }
 
-  if (lead.inn || lead.egrul_note) {
+  if (!notice && (lead.inn || lead.egrul_note)) {
     const statusClass = lead.legal_status === "ACTIVE" ? "ok-text" : "warn-text";
     parts.push(`
       <div class="block">
@@ -962,7 +1141,7 @@ async function openLead(companyId) {
       </div>`);
   }
 
-  if (!lead.profile_ok || !lead.domain) {
+  if (!notice && (!lead.profile_ok || !lead.domain)) {
     parts.push(`<div class="block"><div class="notice">Профиль работодателя не разобрался или домен не указан — пайплайн не смог перейти к поиску людей. Компания осталась в списке как сигнал, но без контактов.</div></div>`);
   }
 
@@ -1081,6 +1260,29 @@ function startPolling(runId) {
 }
 
 /* ---------------- утилиты ---------------- */
+
+// Цена закупки: в извещении это рубли с копейками, в карточке нужен порядок.
+// «17 360 000,04» на экране читается как шум, «17,4 млн руб.» как факт.
+function moneyText(value) {
+  const number = Number(value);
+  if (!value || Number.isNaN(number) || number <= 0) return "не указана";
+  if (number >= 1000000) return `${(number / 1000000).toFixed(1).replace(".", ",")} млн руб.`;
+  if (number >= 1000) return `${Math.round(number / 1000)} тыс. руб.`;
+  return `${Math.round(number)} руб.`;
+}
+
+// Номер из извещения приходит цифрами подряд: 7 495 9886868 1085.
+// Читаемый вид нужен, чтобы человек видел, куда звонить, а не строку цифр.
+function prettyPhone(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 11 && (digits[0] === "7" || digits[0] === "8")) {
+    return `+7 ${digits.slice(1, 4)} ${digits.slice(4, 7)}-${digits.slice(7, 9)}-${digits.slice(9, 11)}`;
+  }
+  if (digits.length === 10) {
+    return `+7 ${digits.slice(0, 3)} ${digits.slice(3, 6)}-${digits.slice(6, 8)}-${digits.slice(8, 10)}`;
+  }
+  return raw || "—";
+}
 
 function plural(n, one, few, many) {
   const mod10 = n % 10;

@@ -27,11 +27,34 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 import store  # noqa: E402
 import runner  # noqa: E402
+from leadgen import tenders as tenders_mod  # noqa: E402
 from leadgen.pipeline import load_config  # noqa: E402
 
 app = FastAPI(title="Лидогенератор — прототип", docs_url="/api/docs")
 
 STATIC = BASE / "static"
+
+# Номер извещения лежит в ссылке на закупку: отдельного поля в базе нет, а
+# выдумывать колонку ради одного источника дороже, чем разобрать URL. Сам разбор
+# и сборка карточки живут в leadgen/tenders.py, чтобы их можно было проверить
+# тестом без поднятия веб-сервера.
+def _notice_index() -> dict[str, dict]:
+    """Извещения из файла сбора: номер → то, что нужно в карточке лида.
+
+    Читаем на каждый запрос, а не держим в памяти. Файл небольшой, зато после
+    пересборки закупок не надо перезапускать сервер и объяснять, почему в
+    карточке старые данные.
+    """
+    cfg = load_config()
+    target = Path((cfg.get("sources") or {}).get("tenders_file") or "data/tenders.json")
+    if not target.is_absolute():
+        target = ROOT / target
+    return tenders_mod.card_index(tenders_mod.load(target))
+
+
+def _attach_notice(row: dict, index: dict[str, dict]) -> dict:
+    """Подставить извещение в строку лида. Нет файла — строку не трогаем."""
+    return tenders_mod.attach_notice(row, index)
 
 
 class RunRequest(BaseModel):
@@ -94,7 +117,9 @@ def get_run(run_id: int) -> dict:
 def leads(run_id: int) -> list[dict]:
     if not store.get_run(run_id):
         raise HTTPException(404, "прогон не найден")
-    return store.list_leads(run_id)
+    rows = store.list_leads(run_id)
+    index = _notice_index()
+    return [_attach_notice(row, index) for row in rows]
 
 
 @app.post("/api/runs")
@@ -121,7 +146,7 @@ def lead(company_id: int) -> dict:
     data = store.get_lead(company_id)
     if not data:
         raise HTTPException(404, "компания не найдена")
-    return data
+    return _attach_notice(data, _notice_index())
 
 
 @app.get("/api/base")

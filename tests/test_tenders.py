@@ -272,6 +272,48 @@ def main() -> int:
     check("телефон: добавочный словом отрезается", tenders._clean_phone("8 495 123-45-67 доб. 12") == "74951234567")
     check("телефон: мусор не превращается в номер", tenders._clean_phone("нет") == "")
 
+    # --- карточка лида: откуда взялась строка -----------------------------
+    # Демо показывает закупку, и первый вопрос на показе всегда один: откуда
+    # этот лид и кому звонить. Строка таблицы знает только ссылку на извещение,
+    # поэтому связь держится на разборе номера из URL.
+    notice = tenders.Notice(
+        reg_number="32616602266",
+        law="223",
+        subject="Оказание услуг по уборке помещений",
+        customer="АО РЖД Логистика",
+        customer_inn="7708888888",
+        price=1450000.0,
+        deadline="30.11.2026",
+        procedure="223-ФЗ",
+        url="https://zakupki.gov.ru/223/purchase/public/purchase/info/common-info.html?regNumber=32616602266",
+        niche="клининг",
+        email="OrlovaLS@rzdlog.ru",
+        phone="78722511117",
+        contact_person="Орлова Людмила Сергеевна",
+    )
+    index = tenders.card_index([notice])
+    check("карточка: номер извлекается из ссылки", tenders.reg_number_of(notice.url) == "32616602266")
+    check("карточка: ссылка не на извещение даёт пустой номер", tenders.reg_number_of("https://hh.ru/vacancy/1") == "")
+    check("карточка: пустой файл не роняет разбор", tenders.reg_number_of("") == "")
+
+    row = {"vacancy_url": notice.url, "company": "АО РЖД Логистика"}
+    tenders.attach_notice(row, index)
+    attached = row.get("notice") or {}
+    check("карточка: извещение подставлено", attached.get("reg_number") == "32616602266")
+    check("карточка: есть кому звонить", attached.get("contact_person") == "Орлова Людмила Сергеевна")
+    check("карточка: есть почта", attached.get("email") == "OrlovaLS@rzdlog.ru")
+    check("карточка: есть цена закупки", attached.get("price") == 1450000.0)
+    check("карточка: есть срок подачи", attached.get("deadline") == "30.11.2026")
+    check("карточка: есть ниша", attached.get("niche") == "клининг")
+
+    foreign = {"vacancy_url": "https://zakupki.gov.ru/epz/order/notice/printForm/view.html?regNumber=999", "company": "Чужая"}
+    tenders.attach_notice(foreign, index)
+    check("карточка: чужой номер не прилипает", "notice" not in foreign)
+
+    empty_row = {"vacancy_url": notice.url}
+    tenders.attach_notice(empty_row, {})
+    check("карточка: без файла закупок строка не меняется", "notice" not in empty_row)
+
     failed = [name for name, ok in checks if not ok]
     for name, ok in checks:
         print(f"  {'ok' if ok else 'ФЕЙЛ'}  {name}")

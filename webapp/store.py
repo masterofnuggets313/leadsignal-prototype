@@ -506,6 +506,19 @@ def list_leads(run_id: int) -> list[dict]:
             "channels": personal,
         }] if row["person_id"] else []
         row.update(tier_mod.classify(people, company_channels))
+
+    # Порядок строк. В SQL приоритета нет: он считается здесь же, из каналов.
+    # Без этой сортировки таблица выходила в порядке вставки, и у закупок, где
+    # сигналов найма нет вовсе, первая строка была случайной. Сортировка
+    # устойчивая, поэтому внутри равного приоритета остается порядок из SQL.
+    result.sort(
+        key=lambda row: (
+            row.get("tier_order", 9),
+            -(row.get("priority") or 0),
+            -(row.get("trigger_vacancies") or 0),
+            -(row.get("total_open") or 0),
+        )
+    )
     return result
 
 

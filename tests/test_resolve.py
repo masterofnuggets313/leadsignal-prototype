@@ -112,6 +112,37 @@ weak_role = person("Пётр Петров", "Менеджер", ["egrul", "websi
 score_weak, _, _ = score_person(weak_role, CFG)
 check("нерешающая роль снижает score", score_weak < score_two, (score_weak, score_two))
 
+# Заказчик из извещения ЕИС сам публикует ФИО, почту и телефон. Это официальная
+# публикация, поэтому потолок за один источник к ней не применяется, а причина
+# в карточке должна говорить про публикацию, а не про отсутствие канала.
+tender_person = person("Орлова Людмила Сергеевна", "Начальник отдела закупок", ["tender"], strength=3)
+score_tender, _, reasons_tender = score_person(tender_person, CFG)
+check(
+    "сила 3 даёт причину про официальную публикацию",
+    "канал из официальной публикации" in reasons_tender,
+    reasons_tender,
+)
+check(
+    "карточка закупки не пишет про отсутствие канала",
+    "валидного канала нет" not in reasons_tender,
+    reasons_tender,
+)
+
+# Тот же человек, тот же канал, но источник не официальный: score упирается
+# в потолок 0.5. Разница и есть та польза, которую дает primary_sources.
+guess_single = person("Пётр Петров", "Начальник отдела закупок", ["website"], strength=3)
+score_capped, _, reasons_capped = score_person(guess_single, CFG)
+check("неофициальный одиночный источник упирается в потолок", score_capped <= 0.5, score_capped)
+check("извещение обходит потолок", score_tender > score_capped, (score_tender, score_capped))
+
+guess_only = person("Пётр Петров", "Генеральный директор", ["website"], strength=2)
+_, _, reasons_guess = score_person(guess_only, CFG)
+check(
+    "догадка без официальной публикации по-прежнему даёт свою причину",
+    "канал подтверждён технически" in reasons_guess,
+    reasons_guess,
+)
+
 print("\n[сборка решения]")
 empty = build_resolution(Company(name="Пустая"), [], CFG)
 check("нет людей → verdict no", empty.verdict == "no", empty.verdict)

@@ -139,7 +139,13 @@ def score_person(person: Person, cfg: dict) -> tuple[float, int, list[str]]:
     else:
         reasons.append("источников нет")
 
-    if best_strength == 2:
+    # Сила канала: 1 это частичное подтверждение, 2 техническое, 3 официальная
+    # публикация (извещение ЕИС). Проверки на 1 и 2 оставляли третий случай в
+    # ветке «валидного канала нет», и карточка с телефоном и почтой из
+    # извещения писала, что канала нет.
+    if best_strength >= 3:
+        reasons.append("канал из официальной публикации")
+    elif best_strength == 2:
         reasons.append("канал подтверждён технически")
     elif best_strength == 1:
         reasons.append("канал подтверждён частично")

@@ -117,6 +117,18 @@ def stats(rows: list[dict]) -> dict:
     }
 
 
+def cut(text: str, size: int) -> str:
+    """Обрезать предмет закупки по границе слова, чтобы строка не рвалась."""
+    text = (text or "").strip()
+    if len(text) <= size:
+        return text
+    head = text[:size]
+    space = head.rfind(" ")
+    if space > size * 0.6:
+        head = head[:space]
+    return head.rstrip(" ,.;:") + " …"
+
+
 def esc(value) -> str:
     return html.escape("" if value is None else str(value))
 
@@ -144,7 +156,7 @@ def write_html(rows: list[dict], path: Path, source_note: str) -> None:
             "<tr>"
             f'<td class="niche-cell">{esc(row["niche"])}</td>'
             f'<td><div class="org">{esc(row["customer"])}</div>'
-            f'<div class="subj">{esc(row["subject"][:110])}</div></td>'
+            f'<div class="subj">{esc(cut(row["subject"], 110))}</div></td>'
             f'<td>{esc(row["person"])}<div class="role">{esc(row["role"])}</div></td>'
             f'<td><a href="mailto:{esc(row["email"])}">{esc(row["email"])}</a></td>'
             f'<td class="phone">{esc(row["phone"])}</td>'
@@ -235,7 +247,7 @@ def main() -> int:
 
     s = stats(rows)
     note = args.note or (
-        f"Источник: официальные извещения ЕИС. {s['law223']} закупок по 223-ФЗ, "
+        f"Источник: официальные извещения ЕИС. {s['law223']} заказчиков по 223-ФЗ, "
         f"{s['law44']} по 44-ФЗ. Ниши задавались при сборе."
     )
     if args.out_html:

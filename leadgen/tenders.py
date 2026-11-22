@@ -658,3 +658,47 @@ def build_resolution(notice: Notice, cfg: dict):
             f"в извещении {notice.reg_number} нет ФИО, только общие контакты заказчика"
         )
     return resolution
+
+
+# Ссылка на извещение в карточке лида хранится как url вакансии/сигнала, и
+# номер закупки в ней единственное, что связывает строку таблицы с извещением.
+# Поэтому разбор номера живет здесь, а не в веб-слое: его надо проверять тестом.
+_REG_NUMBER = re.compile(r"regNumber=(\d+)")
+
+
+def card_index(notices: list[Notice]) -> dict[str, dict]:
+    """Номер извещения → поля, которые показывает карточка лида."""
+    index: dict[str, dict] = {}
+    for notice in notices:
+        index[str(notice.reg_number)] = {
+            "reg_number": notice.reg_number,
+            "law": notice.law,
+            "subject": notice.subject,
+            "customer": notice.customer,
+            "customer_inn": notice.customer_inn,
+            "price": notice.price,
+            "deadline": notice.deadline,
+            "procedure": notice.procedure,
+            "url": notice.url,
+            "niche": notice.niche,
+            "email": notice.email,
+            "phone": notice.phone,
+            "contact_person": notice.contact_person,
+        }
+    return index
+
+
+def reg_number_of(url: str) -> str:
+    """Номер закупки из ссылки. Пустая строка, если ссылка не на извещение."""
+    found = _REG_NUMBER.search(url or "")
+    return found.group(1) if found else ""
+
+
+def attach_notice(row: dict, index: dict[str, dict]) -> dict:
+    """Подставить извещение в строку лида. Нет файла или ссылки — строку не трогаем."""
+    if not index:
+        return row
+    notice = index.get(reg_number_of(row.get("vacancy_url") or ""))
+    if notice:
+        row["notice"] = notice
+    return row

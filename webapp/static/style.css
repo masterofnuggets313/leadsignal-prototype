@@ -581,6 +581,20 @@ a.val:hover { text-decoration: underline; }
   border-radius: var(--radius);
 }
 
+/* Подпись под фильтрами: одной строкой объясняет, откуда взялись строки.
+   Без нее чип «закупка» в таблице читается как загадка. */
+.source-note {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  background: rgba(45, 212, 191, 0.06);
+  border: 1px solid rgba(45, 212, 191, 0.22);
+  border-left: 3px solid var(--accent, #2dd4bf);
+  border-radius: var(--radius);
+}
+
 .precision h3 {
   font-size: 12px;
   font-weight: 600;
