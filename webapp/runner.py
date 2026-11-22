@@ -26,7 +26,7 @@ from leadgen.hh import (  # noqa: E402
 )
 from leadgen.browser import close as close_browser  # noqa: E402
 from leadgen import tenders  # noqa: E402
-from leadgen.companies import load_list  # noqa: E402
+from leadgen.companies import filter_by_query, load_list  # noqa: E402
 from leadgen import discovery  # noqa: E402
 from leadgen import rmsp  # noqa: E402
 from leadgen import fns  # noqa: E402
@@ -170,8 +170,22 @@ def collect(
             if not pairs:
                 finish_run(run_id, "error", f"список компаний пуст или не найден: {csv_path}")
                 return
-            progress(run_id, f"Список компаний: {len(pairs)}. Резолв…")
-            picked = pairs[:limit]
+            # Запрос применяется и к списку. Пока он не применялся, «логистика»
+            # с источником «Список компаний» отдавала первые строки файла, где
+            # лежат дизайн-студии: в подписи прогона одно, в таблице другое.
+            matched = filter_by_query(pairs, query)
+            if not matched:
+                finish_run(
+                    run_id,
+                    "error",
+                    f"в списке нет компаний под запрос «{query}»: в файле {len(pairs)} строк, "
+                    "ни одна не подходит по названию, отрасли или городу. "
+                    "Список это готовый файл, он не ищет в вебе. "
+                    "Очистите поле ниши, чтобы увидеть файл целиком.",
+                )
+                return
+            progress(run_id, f"Список компаний: {len(matched)} из {len(pairs)}. Резолв…")
+            picked = matched[:limit]
         elif source == "tenders":
             # Закупки ЕИС. Сбор идет отдельной командой на машине с доступом к
             # порталу: с датацентрового адреса он не отвечает даже на TCP.

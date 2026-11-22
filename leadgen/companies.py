@@ -11,6 +11,7 @@ hh.ru отдаёт 451 с зарубежного IP (проверено с не�
 from __future__ import annotations
 
 import csv
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,50 @@ class ListSignal:
     site: str = ""
     inn: str = ""
     segment: str = ""
+
+
+def _stems(query: str) -> list[str]:
+    """Основы слов запроса: от четырех букв, по пять символов.
+
+    Пять символов, а не слово целиком, потому что «логистика» должно совпадать
+    и с «Логистик», и с «логистические». Морфологию не разбираем: для отбора
+    по нише этого достаточно.
+    """
+    words = re.split(r"[^0-9a-zа-я]+", (query or "").lower())
+    return [word[:5] for word in words if len(word) >= 4]
+
+
+def filter_by_query(
+    pairs: list[tuple[ListSignal, EmployerProfile]], query: str
+) -> list[tuple[ListSignal, EmployerProfile]]:
+    """Оставить из списка только компании под запрос.
+
+    Раньше запрос не применялся вовсе: человек писал «логистика», выбирал
+    источник «Список компаний» и получал первые строки файла, где лежат
+    дизайн-студии и IT. В подписи прогона стояла логистика, в таблице
+    агентства, и это читалось как поломка поиска.
+
+    Пустой запрос возвращает весь список: «покажи мой файл целиком» это
+    законный сценарий, и отбирать там нечего.
+    """
+    stems = _stems(query)
+    if not stems:
+        return list(pairs)
+
+    out: list[tuple[ListSignal, EmployerProfile]] = []
+    for pair in pairs:
+        signal, profile = pair
+        haystack = " ".join(
+            [
+                signal.company or "",
+                signal.segment or "",
+                signal.area or "",
+                " ".join(profile.industries or []),
+            ]
+        ).lower()
+        if any(stem in haystack for stem in stems):
+            out.append(pair)
+    return out
 
 
 def load_list(path: str | Path) -> list[tuple[ListSignal, EmployerProfile]]:

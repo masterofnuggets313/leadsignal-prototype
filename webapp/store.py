@@ -1186,13 +1186,13 @@ def base_overview(ttl_days: int = 14) -> dict:
     иначе при `ttl_days: 30` в интерфейсе останется четырнадцать дней.
     """
     with connect() as conn:
-        # Компании считаются по названию, а не по строкам: каждый прогон пишет
-        # свою строку, и «1411 компаний» при 627 разных звучало бы как обман.
-        # py_lower, а не lower: встроенный в SQLite не понижает кириллицу,
-        # и «ПРОФКЛИН» с «Профклин» посчитались бы двумя компаниями.
+        # Компании считаются по тому же правилу, что выборка «Из базы»: ключ
+        # ИНН, потом домен, потом название, пустые карточки не в счет. Пока
+        # здесь считались все строки с названием, строка «В базе» обещала 645
+        # компаний, а кнопка отдавала 562.
+        companies = _base_company_count(conn)
         row = conn.execute(
-            "SELECT COUNT(DISTINCT py_lower(name)) AS companies,"
-            " COUNT(DISTINCT CASE WHEN domain <> '' THEN py_lower(domain) END) AS domains"
+            "SELECT COUNT(DISTINCT CASE WHEN domain <> '' THEN py_lower(domain) END) AS domains"
             " FROM companies"
         ).fetchone()
         people = conn.execute(
@@ -1220,7 +1220,7 @@ def base_overview(ttl_days: int = 14) -> dict:
             (f"-{int(ttl_days)} days",),
         ).fetchone()
     return {
-        "companies": row["companies"] or 0,
+        "companies": companies,
         "domains": row["domains"] or 0,
         "domains_fresh": fresh["domains"] or 0,
         "people": people["people"] or 0,
@@ -1492,33 +1492,35 @@ def contact_status_order(kind: str) -> int:
     return CHANNEL_ORDER.get(kind or "", 99)
 
 
+def _base_company_count(conn: sqlite3.Connection) -> int:
+    """Сколько карточек в накопленной базе — по тому же правилу, что выборка.
+
+    Пустые карточки не считаем: выборка их выбрасывает, а карточка без людей
+    и без контактов это след таймаута, а не лид. Число нужно одно на кнопку
+    «Из базы», на строку «В базе» и на план поиска: три разных числа об одном
+    и том же читаются как ошибка счета.
+    """
+    expr = _base_key("c")
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM ("
+        f"  SELECT {expr} AS k FROM companies c JOIN runs r ON c.run_id = r.id"
+        "   WHERE r.status = 'done'"
+        "     AND c.id IN (SELECT company_id FROM people"
+        "                  UNION SELECT company_id FROM company_channels)"
+        "   GROUP BY k"
+        ")"
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def count_base_companies() -> int:
     """Сколько компаний в накопленной базе.
 
     Нужно плану поиска: без этого числа форма не может честно показать
     «Из базы» серым, когда база пуста, и человек жмет кнопку в пустоту.
-
-    Ключ тот же, что у выборки: ИНН, потом домен, потом название. Пока здесь
-    считались только домены, форма писала «в базе 18 компаний», а кнопка
-    отдавала 543 карточки. Два числа об одном и том же расходятся на глазах
-    у клиента, и веры после этого нет ни одному.
     """
     with connect() as conn:
-        expr = _base_key("c")
-        # Пустые карточки не считаем: выборка их тоже выбрасывает, а карточка
-        # без людей и без контактов это след таймаута, а не лид. Иначе кнопка
-        # обещает 597, а отдает 543, и это ровно то расхождение, из-за
-        # которого число переделывали.
-        row = conn.execute(
-            f"SELECT COUNT(*) FROM ("
-            f"  SELECT {expr} AS k FROM companies c JOIN runs r ON c.run_id = r.id"
-            "   WHERE r.status = 'done'"
-            "     AND c.id IN (SELECT company_id FROM people"
-            "                  UNION SELECT company_id FROM company_channels)"
-            "   GROUP BY k"
-            ")"
-        ).fetchone()
-    return int(row[0] or 0) if row else 0
+        return _base_company_count(conn)
 
 
 def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> list[dict]:
