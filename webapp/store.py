@@ -1119,9 +1119,12 @@ def base_overview() -> dict:
     а не «сколько строк мы записали».
     """
     with connect() as conn:
+        # Компании считаются по названию, а не по строкам: каждый прогон пишет
+        # свою строку, и «1411 компаний» при 627 разных звучало бы как обман.
         row = conn.execute(
-            "SELECT COUNT(*) AS companies, COUNT(DISTINCT lower(domain)) AS domains"
-            " FROM companies WHERE domain <> ''"
+            "SELECT COUNT(DISTINCT lower(name)) AS companies,"
+            " COUNT(DISTINCT CASE WHEN domain <> '' THEN lower(domain) END) AS domains"
+            " FROM companies"
         ).fetchone()
         people = conn.execute("SELECT COUNT(DISTINCT full_name) AS people FROM people").fetchone()
         contacts = conn.execute(

@@ -225,15 +225,19 @@ async function loadBaseInfo() {
       return;
     }
     const ttl = b.ttl_days > 0 ? `свежих (≤${b.ttl_days} дн.): ${b.domains_fresh}` : "переиспользование выключено";
+    // Все три числа считаются по всей базе, без фильтров. Раньше компании
+    // считались только по строкам с доменом, а люди по всем подряд, и рядом
+    // с «18 компаний» стояло «540 человек». Разные основания в одной строке
+    // читаются как ошибка счёта.
     box.innerHTML =
       `<span class="base-label">в базе</span>` +
-      `<span><b>${b.domains}</b> компаний</span>` +
+      `<span><b>${b.companies}</b> компаний</span>` +
       `<span><b>${b.people}</b> человек</span>` +
       `<span><b>${b.contacts}</b> подтверждённых контактов</span>` +
       (b.contacts_probable
         ? `<span class="base-dim">${b.contacts_probable} вероятных</span>`
         : "") +
-      `<span class="base-dim">${ttl}</span>`;
+      `<span class="base-dim">${b.domains} доменов для повторного сбора · ${ttl}</span>`;
     box.classList.remove("hidden");
   } catch (e) {
     box.classList.add("hidden");

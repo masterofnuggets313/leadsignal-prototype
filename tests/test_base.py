@@ -277,7 +277,10 @@ def main() -> int:
     r3 = make_run(days_ago(30))
     seed_company(r3, domain="old.ru", name="Old")
     overview = store.base_overview()
-    checks.append(("строк компаний три", overview["companies"] == 3))
+    # Три строки в companies, но компаний две: acme.ru попал в базу дважды,
+    # потому что прогонов было два. Считать строки значит обещать больше, чем
+    # есть, поэтому companies считается по названию, а не по строкам.
+    checks.append(("компаний две, а не три строки", overview["companies"] == 2))
     checks.append(("уникальных доменов два", overview["domains"] == 2))
     checks.append(("свежих доменов один", overview["domains_fresh"] == 1))
     checks.append(("подтверждённых контактов нет — сила 1 это не подтверждение",
