@@ -21,10 +21,11 @@
   <form id="searchForm">
     <div class="s-row">
       <label class="s-field s-grow">
-        <span class="s-label">Кого ищем</span>
+        <span class="s-label">Ниша или отрасль</span>
         <input type="text" id="query"
-               placeholder="Ниша или должность: клининг, коммерческий директор"
+               placeholder="клининг"
                autocomplete="off">
+        <span class="s-hint" id="queryHint">Пишите нишу клиента, а не должность: клининг, строительство, логистика</span>
       </label>
       <label class="s-field">
         <span class="s-label">Регион</span>
@@ -39,7 +40,7 @@
 
     <div class="s-row s-row-2">
       <div class="s-field">
-        <span class="s-label">Что искать</span>
+        <span class="s-label">Откуда брать компании</span>
         <div class="chips" id="sourceChips">
           <button type="button" class="chip-btn" data-source="tenders"
                   title="Извещения ЕИС: заказчик сам публикует ФИО, почту и телефон ответственного лица">
@@ -64,7 +65,7 @@
         </div>
       </div>
       <div class="s-field">
-        <span class="s-label">Что собрать</span>
+        <span class="s-label">Что показать в таблице</span>
         <div class="chips" id="collectChips">
           <label class="chip-check" title="ФИО и должность человека, к которому идем">
             <input type="checkbox" data-collect="person" checked> ЛПР
@@ -86,11 +87,12 @@
     </div>
 
     <details class="s-adv" id="icpBox">
-      <summary>Портрет клиента: разобрать описание продукта</summary>
+      <summary>Портрет клиента (по желанию)</summary>
       <div class="icp-body">
         <p class="icp-hint">
-          Опишите, что продаете и кому. Из текста соберутся отрасли, роли,
-          боли и поводы для звонка. Это правила, их видно и можно поправить.
+          Шаг не обязательный. Опишите, что продаете и кому: система вытащит
+          отрасли, роли, боли и поводы для звонка. Потом кнопкой подставит
+          отрасль в поиск. Без этого шага все работает так же.
         </p>
         <textarea id="icpText" rows="3"
                   placeholder="Например: сервис холодного обзвона для клининговых компаний. Ищем руководителя отдела продаж и коммерческого директора. Работаем со средним бизнесом."></textarea>
@@ -103,7 +105,7 @@
     </details>
 
     <details class="s-adv">
-      <summary>Настройки сбора</summary>
+      <summary>Дополнительно (можно не трогать)</summary>
       <div class="s-row">
         <select id="source" title="Откуда брать компании: вакансии, закупки, список или база">
           <option value="">источник: как в конфиге</option>
