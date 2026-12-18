@@ -676,6 +676,18 @@
       + '<button type="button" class="vbtn" data-verdict="no" data-kind="' + esc((tgCh || phoneCh || mailCh || {}).kind || '') + '" data-value="' + esc((tgCh || phoneCh || mailCh || {}).value || '') + '">Нет, не тот</button>'
       + '</div>';
 
+    // История приходит из observations: когда впервые увидели и когда видели
+    // последний раз. Без неё непонятно, свежий ли контакт в карточке.
+    const obs = d.observations || [];
+    const history = obs.length
+      ? '<div class="sec-label" style="margin-top:18px">История наблюдений</div>'
+        + '<div class="obs-list">' + obs.slice(0, 12).map((o) =>
+            '<div class="obs-row"><span class="fk">' + esc(o.kind) + ': ' + esc(o.value) + '</span>'
+            + '<span class="fv">' + esc(String(o.first_seen || '').slice(0, 10))
+            + ' — ' + esc(String(o.last_seen || '').slice(0, 10)) + '</span></div>'
+          ).join('') + '</div>'
+      : '';
+
     return '<div class="modal-head"><div><h2>' + esc(d.name) + '</h2>'
       + '<div class="modal-sub">' + esc([
         d.legal_name, d.inn ? 'ИНН ' + d.inn : '', d.ogrn ? 'ОГРН ' + d.ogrn : '', d.industry, d.city || d.region,
@@ -684,7 +696,7 @@
       + scoreHtml
       + '<button type="button" class="modal-close" aria-label="Закрыть">×</button></div>'
       + '<div class="modal-line"></div>'
-      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + '</div></div>'
+      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + history + '</div></div>'
       + '<div class="modal-line"></div>'
       + '<div class="modal-actions">' + actions + '</div>';
   }
@@ -721,10 +733,77 @@
     window.location.href = '/api/export/xlsx?run_id=' + state.run.id;
   }
 
+
+
+  async function openSources() {
+    const modal = $('modal');
+    const body = $('modalBody');
+    body.innerHTML = '<div class="empty">Загружаю источники…</div>';
+    modal.classList.remove('hidden');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    try {
+      const res = await fetch('/api/sources', { credentials: 'same-origin' });
+      const data = await res.json();
+      if (!res.ok) throw new Error('ошибка загрузки');
+      renderSourcesModal(Array.isArray(data) ? data : []);
+    } catch (err) {
+      body.innerHTML = '<button type="button" class="modal-close" aria-label="Закрыть">×</button>'
+        + '<div class="empty">Не удалось загрузить источники: ' + esc(err.message) + '</div>';
+      body.querySelector('.modal-close').addEventListener('click', closeModal);
+    }
+  }
+
+  function renderSourcesModal(items) {
+    const body = $('modalBody');
+    const statusCls = { ok: 'ok', needs_key: 'key', limited: 'limited', unavailable: 'off' };
+    const statusLabel = { ok: 'Работает', needs_key: 'Нужен ключ', limited: 'Ограничен', unavailable: 'Недоступен' };
+    const order = { ok: 0, limited: 1, needs_key: 2, unavailable: 3 };
+    const rows = (items || []).slice().sort((a, b) =>
+      (order[a.status] ?? 9) - (order[b.status] ?? 9) || String(a.name).localeCompare(String(b.name))
+    );
+    const badges = (items || []).reduce((acc, x) => {
+      acc[x.status] = (acc[x.status] || 0) + 1;
+      return acc;
+    }, {});
+
+    let html = '<button type="button" class="modal-close" aria-label="Закрыть">×</button>'
+      + '<div class="sec-label">Источники</div>'
+      + '<div class="import-head">' + esc((items || []).length) + ' источников · '
+      + Object.entries(badges).map(([k, n]) => esc(statusLabel[k] || k) + ': ' + n).join(' · ')
+      + '</div>'
+      + '<div class="import-head" style="margin-top:6px">Статус «Нужен ключ» означает: интеграция подготовлена, '
+      + 'но платный провайдер не подключён — данные не выдумываются.</div>'
+      + '<div class="src-table-wrap"><table class="src-table"><thead><tr>'
+      + '<th>Источник</th><th>Статус</th><th>Тип</th><th>Ограничения</th><th>Стоимость</th>'
+      + '<th>Вызовы</th><th>Ошибки</th><th>Время, мс</th><th>Примечание</th>'
+      + '</tr></thead><tbody>';
+    rows.forEach((s) => {
+      const st = s.status || 'ok';
+      html += '<tr>'
+        + '<td><b>' + esc(s.name) + '</b></td>'
+        + '<td><span class="src-badge ' + esc(statusCls[st] || 'limited') + '">' + esc(statusLabel[st] || st) + '</span></td>'
+        + '<td>' + esc(s.kind || '—') + '</td>'
+        + '<td>' + esc(s.limits || '—') + '</td>'
+        + '<td>' + esc(s.cost || '—') + '</td>'
+        + '<td>' + esc(s.calls || 0) + (s.ok_calls ? ' (' + esc(s.ok_calls) + ' ok)' : '') + '</td>'
+        + '<td>' + esc(s.errors || 0) + '</td>'
+        + '<td>' + esc(s.total_ms || 0) + '</td>'
+        + '<td>' + esc(s.note || '') + '</td>'
+        + '</tr>';
+    });
+    html += '</tbody></table></div>'
+      + '<div class="import-actions2"><button type="button" class="btn-ghost btn-sm" id="sourcesRefresh">Обновить</button></div>';
+    body.innerHTML = html;
+    body.querySelector('.modal-close').addEventListener('click', closeModal);
+    body.querySelector('#sourcesRefresh').addEventListener('click', openSources);
+  }
+
   function initEvents() {
     $('searchForm').addEventListener('submit', startRun);
     $('exportBtn').addEventListener('click', exportCsv);
     $('exportXlsxBtn').addEventListener('click', exportXlsx);
+    $('sourcesBtn').addEventListener('click', openSources);
     $('modalBackdrop').addEventListener('click', closeModal);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
