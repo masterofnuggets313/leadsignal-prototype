@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 log = logging.getLogger(__name__)
 
@@ -29,21 +30,38 @@ USER_AGENT = (
 # без них не проходят, а страница остаётся пустой.
 _BLOCKED_TYPES = {"image", "media"}
 
-_state: dict = {"playwright": None, "browser": None, "context": None, "failed": False}
+# Синхронный Playwright привязан к потоку, который его создал. При
+# параллельных воркерах у каждого потока свой браузер, поэтому состояние —
+# thread-local, а реестр всех состояний нужен close(): иначе браузеры
+# потоков-воркеров остались бы висеть после прогона.
+_tls = threading.local()
+_all_states: list[dict] = []
+_all_lock = threading.Lock()
+
+
+def _state() -> dict:
+    state = getattr(_tls, "state", None)
+    if state is None:
+        state = {"playwright": None, "browser": None, "context": None, "failed": False}
+        _tls.state = state
+        with _all_lock:
+            _all_states.append(state)
+    return state
 
 
 def _ensure_browser():
     """Лениво поднять браузер. None, если Playwright недоступен."""
-    if _state["browser"] is not None:
-        return _state["browser"]
-    if _state["failed"]:
+    state = _state()
+    if state["browser"] is not None:
+        return state["browser"]
+    if state["failed"]:
         return None
 
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         log.warning("playwright не установлен — headless-проход недоступен")
-        _state["failed"] = True
+        state["failed"] = True
         return None
 
     try:
@@ -58,11 +76,11 @@ def _ensure_browser():
             viewport={"width": 1366, "height": 900},
         )
         context.route("**/*", _route_handler)
-        _state.update(playwright=pw, browser=browser, context=context)
+        state.update(playwright=pw, browser=browser, context=context)
         return browser
     except Exception as exc:  # noqa: BLE001 — браузер может не запуститься по многим причинам
         log.warning("браузер не запустился: %s", exc)
-        _state["failed"] = True
+        state["failed"] = True
         return None
 
 
@@ -107,7 +125,7 @@ def render(url: str, timeout_ms: int = 20000, wait_ms: int = 8000) -> str | None
 
     page = None
     try:
-        page = _state["context"].new_page()
+        page = _state()["context"].new_page()
         page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
 
         # Браузер ходит по редиректам сам, поэтому проверять надо не тот адрес,
@@ -146,19 +164,23 @@ def render(url: str, timeout_ms: int = 20000, wait_ms: int = 8000) -> str | None
 
 
 def close() -> None:
-    """Закрыть браузер. Вызывать в конце прогона, иначе останутся процессы."""
-    for key in ("context", "browser"):
-        obj = _state.get(key)
-        if obj is not None:
+    """Закрыть браузеры всех потоков. Вызывать в конце прогона, иначе останутся процессы."""
+    with _all_lock:
+        states = list(_all_states)
+        _all_states.clear()
+    for state in states:
+        for key in ("context", "browser"):
+            obj = state.get(key)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                state[key] = None
+        pw = state.get("playwright")
+        if pw is not None:
             try:
-                obj.close()
+                pw.stop()
             except Exception:  # noqa: BLE001
                 pass
-            _state[key] = None
-    pw = _state.get("playwright")
-    if pw is not None:
-        try:
-            pw.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        _state["playwright"] = None
+            state["playwright"] = None

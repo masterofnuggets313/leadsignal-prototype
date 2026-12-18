@@ -788,16 +788,25 @@ def collect(
         for signal, profile in picked:
             job_ids.append(create_job(run_id, getattr(signal, "company", "") or getattr(profile, "name", "")))
 
-        for index, (signal, profile) in enumerate(picked, start=1):
-            if run_cancelled(run_id):
-                cancel_run_jobs(run_id)
-                finish_run(run_id, "cancelled", f"остановлен пользователем на {index}/{len(picked)}")
-                return
-            job_id = job_ids[index - 1]
-            start_job(job_id)
+        counters = {"phones": 0, "saved": 0, "people": 0, "fresh": 0, "reused": 0}
+        total = len(picked)
+        _worker_tls = threading.local()
+
+        def _worker_pipeline() -> "Pipeline":
+            # Синхронный пайплайн хранит состояние последней компании
+            # (last_party, site_note…), поэтому при параллельных воркерах
+            # у каждого потока свой экземпляр.
+            pl = getattr(_worker_tls, "pipeline", None)
+            if pl is None:
+                pl = Pipeline(cfg)
+                _worker_tls.pipeline = pl
+            return pl
+
+        def _process_one(index: int, signal, profile, job_id: int) -> None:
+            pl = _worker_pipeline()
             progress(
                 run_id,
-                f"[{index}/{len(picked)}] {signal.company}: профиль и резолв…",
+                f"[{index}/{total}] {signal.company}: профиль и резолв…",
             )
             if profile is None and getattr(signal, "employer_id", ""):
                 # Только если профиль вообще может быть: у компании из реестра
@@ -837,7 +846,7 @@ def collect(
                         profile.site_url = found_site["site"]
                     progress(
                         run_id,
-                        f"[{index}/{len(picked)}] {signal.company}: сайт найден "
+                        f"[{index}/{total}] {signal.company}: сайт найден "
                         f"(сходство {found_site['score']:.0%}) — обхожу",
                     )
 
@@ -858,22 +867,22 @@ def collect(
                 )
                 people: list = []
                 if company.inn:
-                    people = pipeline.egrul.lookup(company)
+                    people = pl.egrul.lookup(company)
                 # Сайта нет, значит телефона с сайта тоже нет. У компании из
                 # реестра это единственный шанс получить номер: без него в
                 # карточке нечего показывать, кроме названия.
-                contact_channels = _source_channels(signal) + pipeline.companium_channels(company, [])
+                contact_channels = _source_channels(signal) + pl.companium_channels(company, [])
                 if any(channel.kind == "phone" for channel in contact_channels):
-                    phones_total += 1
+                    counters["phones"] += 1
                 company_id = add_company(
                     run_id,
                     signal,
                     profile,
-                    party=pipeline.egrul.last_party,
-                    egrul_note=pipeline.egrul.last_note or pipeline.companium_note,
+                    party=pl.egrul.last_party,
+                    egrul_note=pl.egrul.last_note or pl.companium_note,
                     company_channels=contact_channels,
                 )
-                saved_total += 1
+                counters["saved"] += 1
                 if people:
                     resolution = build_resolution(company, people, cfg)
                     if (cfg.get("sources") or {}).get("reverse_lookup", True):
@@ -881,9 +890,9 @@ def collect(
                     apply_to_resolution(resolution, get_verdicts(), cfg)
                     for person in [p for p in (resolution.person,) if p is not None]:
                         add_person(company_id, person, resolution)
-                    people_total += 1
+                    counters["people"] += 1
                 finish_job(job_id, "done")
-                continue
+                return
 
             company = Company(
                 name=profile.name or signal.company,
@@ -903,21 +912,21 @@ def collect(
                     # Решения могли появиться после того прогона — копия должна
                     # их учитывать, иначе снятый канал вернётся через базу.
                     apply_verdicts_to_company(company_id, get_verdicts())
-                    reused_total += 1
-                    saved_total += 1
+                    counters["reused"] += 1
+                    counters["saved"] += 1
                     progress(
                         run_id,
-                        f"[{index}/{len(picked)}] {signal.company}: из базы, "
+                        f"[{index}/{total}] {signal.company}: из базы, "
                         f"проверено {known['age_text']}",
                     )
                     finish_job(job_id, "done")
-                    continue
+                    return
 
             resolution = None
             last_error: Exception | None = None
             for attempt in range(1, 3):
                 try:
-                    resolution = pipeline.process(company)
+                    resolution = pl.process(company)
                     break
                 except Exception as exc:  # noqa: BLE001 — одна компания не должна ронять прогон
                     last_error = exc
@@ -935,10 +944,10 @@ def collect(
                     egrul_note=f"сбой пайплайна: {type(last_error).__name__}: {str(last_error)[:180]}",
                 )
                 finish_job(job_id, "error", f"{type(last_error).__name__}: {str(last_error)[:180]}")
-                continue
+                return
 
-            fresh_total += 1
-            saved_total += 1
+            counters["fresh"] += 1
+            counters["saved"] += 1
 
             # Ручные решения человека сильнее автоматики: «не тот» убираем,
             # «тот» поднимаем до подтверждённого. Без этого тёзки всплывали
@@ -947,11 +956,11 @@ def collect(
 
             # company.inn заполняется обходом сайта, поэтому читаем его
             # после process, а не до.
-            party = pipeline.egrul.last_party
+            party = pl.egrul.last_party
             # Причина «нет телефона» должна быть видна в карточке: иначе
             # пустой контакт читается как небрежность сбора.
             note = " ".join(
-                part for part in (pipeline.site_note, pipeline.egrul.last_note, pipeline.companium_note) if part
+                part for part in (pl.site_note, pl.egrul.last_note, pl.companium_note) if part
             )
             source_channels = _source_channels(signal)
             if source_channels:
@@ -970,8 +979,51 @@ def collect(
             people = [p for p in (resolution.person,) if p is not None]
             for person in people:
                 add_person(company_id, person, resolution)
-            people_total += len(people)
+            counters["people"] += len(people)
             finish_job(job_id, "done")
+
+        workers = int(((cfg.get("limits") or {}).get("workers") or 1))
+        if workers <= 1:
+            for index, (signal, profile) in enumerate(picked, start=1):
+                if run_cancelled(run_id):
+                    cancel_run_jobs(run_id)
+                    finish_run(run_id, "cancelled", f"остановлен пользователем на {index}/{total}")
+                    return
+                job_id = job_ids[index - 1]
+                start_job(job_id)
+                try:
+                    _process_one(index, signal, profile, job_id)
+                except Exception as exc:  # noqa: BLE001 — одна компания не должна ронять прогон
+                    log.exception("сбой обработки компании %s", getattr(signal, "company", ""))
+                    finish_job(job_id, "error", f"{type(exc).__name__}: {str(exc)[:180]}")
+        else:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {}
+                for index, (signal, profile) in enumerate(picked, start=1):
+                    if run_cancelled(run_id):
+                        break
+                    job_id = job_ids[index - 1]
+                    start_job(job_id)
+                    futures[pool.submit(_process_one, index, signal, profile, job_id)] = (index, signal)
+                for fut in as_completed(futures):
+                    index, signal = futures[fut]
+                    try:
+                        fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("сбой обработки компании %s", getattr(signal, "company", ""))
+                        finish_job(job_ids[index - 1], "error", f"{type(exc).__name__}: {str(exc)[:180]}")
+            if run_cancelled(run_id):
+                cancel_run_jobs(run_id)
+                finish_run(run_id, "cancelled", "остановлен пользователем")
+                return
+
+        phones_total = counters["phones"]
+        saved_total = counters["saved"]
+        people_total = counters["people"]
+        fresh_total = counters["fresh"]
+        reused_total = counters["reused"]
 
         # Итог прогона должен говорить, откуда взялись контакты: иначе
         # «быстро» и «пусто» выглядят одинаково. Для реестра отдельная строка:

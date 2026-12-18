@@ -8,6 +8,7 @@ base:
   ttl_days: 14
 
 limits:
+  workers: 1            # параллельных воркеров обработки компаний (1 — последовательно)
   max_companies: 100
   team_pages_per_site: 4
   http_timeout: 12
