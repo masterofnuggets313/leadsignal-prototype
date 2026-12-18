@@ -545,7 +545,7 @@ def lead(company_id: int) -> dict:
     return _attach_notice(data, _notice_index())
 
 
-def _attachment_name(query: str) -> str:
+def _attachment_name(query: str, ext: str = ".csv") -> str:
     """Заголовок Content-Disposition для выгрузки.
 
     Имя файла собирается из запроса, а запрос бывает кириллицей. Starlette
@@ -562,8 +562,8 @@ def _attachment_name(query: str) -> str:
     # получит имя без единого признака того, что это выгрузка.
     if not any(ch.isalnum() for ch in ascii_stem):
         ascii_stem = "export"
-    name = f"base-{ascii_stem}.csv"
-    pretty = quote(f"base-{stem}.csv", safe="")
+    name = f"base-{ascii_stem}{ext}"
+    pretty = quote(f"base-{stem}{ext}", safe="")
     return f'attachment; filename="{name}"; filename*=UTF-8\'\'{pretty}'
 
 
@@ -656,6 +656,31 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: 
 
 class ExportSelected(BaseModel):
     ids: list[int] = Field(default_factory=list)
+
+
+@app.get("/api/export/xlsx")
+def export_xlsx_base(query: str = "", limit: int = 500, run_id: int = 0):
+    """XLSX-выгрузка: отдельные листы по ТЗ — компании, люди, связи, контакты,
+    доказательства, источники, ошибки обработки."""
+    limit = max(1, min(limit, 5000))
+    content = store.export_xlsx(query=query, limit=limit, run_id=run_id)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": _attachment_name(query, ".xlsx")},
+    )
+
+
+@app.post("/api/export/selected/xlsx")
+def export_selected_xlsx(payload: ExportSelected) -> Response:
+    """XLSX ровно по выбранным на экране строкам."""
+    ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
+    content = store.export_xlsx(ids=ids, limit=max(len(ids), 1)) if ids else store.export_xlsx(limit=1)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": _attachment_name("экран", ".xlsx")},
+    )
 
 
 @app.post("/api/export/selected")

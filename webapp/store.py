@@ -2217,6 +2217,7 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0,
             f"{kind}:{value}" for kind, value in company_kinds.items() if kind != "phone"
         )
         common = {
+            "company_id": company["id"],
             "company": company["name"],
             "domain": company["domain"],
             "industry": company.get("industry", ""),
@@ -2582,3 +2583,151 @@ def job_stats(run_id: int) -> dict:
             (int(run_id),),
         ).fetchall()
     return {row["stage"]: row["n"] for row in rows}
+
+
+def export_xlsx(query: str = "", limit: int = 500, run_id: int = 0,
+                ids: list[int] | None = None) -> bytes:
+    """XLSX с отдельными листами по ТЗ: компании, люди, связи, контакты,
+    доказательства, источники, ошибки обработки.
+
+    Неподтверждённые контакты не выкидываются: они остаются со своим статусом
+    (check_status / ownership_status), чтобы клиент видел разницу.
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    rows = export_rows(query=query, limit=limit, run_id=run_id, ids=ids)
+    company_ids = sorted({int(r["company_id"]) for r in rows if r.get("company_id")})
+
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    def add_sheet(title: str, header: list[str], data: list[list]) -> None:
+        ws = wb.create_sheet(title[:31])
+        ws.append(header)
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+        for item in data:
+            ws.append(["" if v is None else v for v in item])
+        for i in range(1, len(header) + 1):
+            width = max((len(str(ws.cell(row=r, column=i).value or "")) for r in range(1, ws.max_row + 1)), default=10)
+            ws.column_dimensions[get_column_letter(i)].width = min(60, max(12, width + 2))
+        ws.freeze_panes = "A2"
+
+    # 1. Компании
+    seen: dict[int, dict] = {}
+    for r in rows:
+        cid = r.get("company_id")
+        if cid and cid not in seen:
+            seen[cid] = r
+    add_sheet(
+        "Компании",
+        ["ID", "Компания", "Сайт", "ИНН", "ОГРН", "Отрасль", "Город", "Температура",
+         "Повод", "Дата повода", "Активность", "Телефон", "Почта", "Telegram", "Численность"],
+        [[cid, c.get("company", ""), c.get("domain", ""), c.get("inn", ""), c.get("ogrn", ""),
+          c.get("industry", ""), c.get("city", ""), c.get("tier", ""), c.get("trigger_type", ""),
+          c.get("trigger_date", ""), c.get("activity", ""), c.get("phone", ""),
+          c.get("email", ""), c.get("telegram", ""), c.get("employees", "")]
+         for cid, c in seen.items()],
+    )
+
+    # 2. Люди
+    add_sheet(
+        "Люди",
+        ["Компания", "ФИО", "Должность", "Класс роли", "Оценка", "Вердикт", "Телефон",
+         "Чей номер", "Telegram", "WhatsApp", "Email", "Соцсети", "Гипотезы"],
+        [[r.get("company", ""), r.get("person", ""), r.get("role", ""), r.get("role_class", ""),
+          r.get("score", ""), r.get("verdict", ""), r.get("phone", ""), r.get("phone_owner", ""),
+          r.get("telegram", ""), r.get("whatsapp", ""), r.get("email", ""), r.get("socials", ""),
+          r.get("other_channels", "")] for r in rows if r.get("person")],
+    )
+
+    with connect() as conn:
+        # 3. Связи компаний и людей
+        links = []
+        if company_ids:
+            marks = ",".join("?" * len(company_ids))
+            links = conn.execute(
+                f"SELECT pc.*, p.full_name, c.name AS company_name FROM person_companies pc"
+                f" JOIN people p ON p.id = pc.person_id JOIN companies c ON c.id = pc.company_id"
+                f" WHERE pc.company_id IN ({marks}) ORDER BY pc.id",
+                company_ids,
+            ).fetchall()
+        add_sheet(
+            "Связи",
+            ["Человек", "Компания", "Должность", "Тип связи", "Источник", "Уверенность",
+             "Актуальна", "Дата с", "Дата по", "Обновлено"],
+            [[l["full_name"], l["company_name"], l["role"], l["link_type"], l["source"],
+              l["confidence"], "да" if l["actual"] else "нет", l["date_from"], l["date_to"],
+              l["updated_at"]] for l in links],
+        )
+
+        # 4. Контакты
+        contacts = []
+        if company_ids:
+            marks = ",".join("?" * len(company_ids))
+            contacts = conn.execute(
+                f"SELECT cl.entity_type, cl.entity_id, cl.role AS link_role, ct.* FROM contact_links cl"
+                f" JOIN contacts ct ON ct.id = cl.contact_id"
+                f" WHERE (cl.entity_type = 'company' AND cl.entity_id IN ({marks}))"
+                f"    OR (cl.entity_type = 'person' AND cl.entity_id IN"
+                f"        (SELECT id FROM people WHERE company_id IN ({marks})))"
+                f" ORDER BY ct.id",
+                company_ids + company_ids,
+            ).fetchall()
+        add_sheet(
+            "Контакты",
+            ["Кому", "Тип", "Исходное значение", "Нормализовано", "Проверка", "Принадлежность",
+             "Источник", "URL", "Первое появление", "Последняя проверка", "Примечание"],
+            [[("компания" if c["entity_type"] == "company" else "человек") + " #" + str(c["entity_id"]),
+              c["kind"], c["raw_value"], c["value"], c["check_status"], c["ownership_status"],
+              c["source_kind"], c["source_url"], c["first_seen"], c["last_checked"], c["note"]]
+             for c in contacts],
+        )
+
+        # 5. Доказательства
+        evidences = []
+        if company_ids:
+            marks = ",".join("?" * len(company_ids))
+            evidences = conn.execute(
+                f"SELECT * FROM evidences WHERE (entity_type = 'company' AND entity_id IN ({marks}))"
+                f" OR (entity_type = 'person' AND entity_id IN"
+                f"     (SELECT id FROM people WHERE company_id IN ({marks}))) ORDER BY id",
+                company_ids + company_ids,
+            ).fetchall()
+        add_sheet(
+            "Доказательства",
+            ["Сущность", "ID", "Факт", "Источник", "Тип источника", "URL", "Цитата", "Контекст",
+             "Метод", "Основание сопоставления", "Достоверность", "Опубликовано", "Получено"],
+            [[e["entity_type"], e["entity_id"], e["fact"], e["source_name"], e["source_type"],
+              e["url"], e["quote"], e["context"], e["method"], e["match_basis"], e["reliability"],
+              e["published_at"], e["received_at"]] for e in evidences],
+        )
+
+        # 6. Источники
+        srcs = conn.execute("SELECT * FROM sources ORDER BY name").fetchall()
+        add_sheet(
+            "Источники",
+            ["Название", "Тип", "Адаптер", "Статус", "Примечание", "Лимиты", "Стоимость",
+             "Вызовов", "Успешных", "Ошибок", "Время, мс", "Последний вызов"],
+            [[x["name"], x["kind"], x["adapter"], x["status"], x["note"], x["limits"], x["cost"],
+              x["calls"], x["ok_calls"], x["errors"], x["total_ms"], x["last_call"]] for x in srcs],
+        )
+
+        # 7. Ошибки и ограничения обработки
+        jobs = conn.execute(
+            "SELECT * FROM jobs WHERE stage IN ('error', 'cancelled') ORDER BY id DESC LIMIT 500"
+        ).fetchall()
+        add_sheet(
+            "Ошибки",
+            ["Прогон", "Компания", "Этап", "Попытки", "Ошибка", "Создано", "Завершено"],
+            [[j["run_id"], j["company_name"], j["stage"], j["attempts"], j["error"],
+              j["created_at"], j["finished_at"]] for j in jobs],
+        )
+
+    import io as _io
+
+    buffer = _io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()

@@ -716,9 +716,15 @@
     window.location.href = '/api/export?run_id=' + state.run.id;
   }
 
+  function exportXlsx() {
+    if (!state.run) return;
+    window.location.href = '/api/export/xlsx?run_id=' + state.run.id;
+  }
+
   function initEvents() {
     $('searchForm').addEventListener('submit', startRun);
     $('exportBtn').addEventListener('click', exportCsv);
+    $('exportXlsxBtn').addEventListener('click', exportXlsx);
     $('modalBackdrop').addEventListener('click', closeModal);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
 
