@@ -444,6 +444,11 @@ details.more[open] summary::before { content: "▾ "; }
 .src-badge.limited { background: rgba(255, 152, 0, .14); color: #e5942e; }
 .src-badge.off { background: rgba(244, 67, 54, .14); color: #ef6b5e; }
 
+.obs-details { margin-top: 16px; border-top: 1px solid var(--line); }
+.obs-details summary { cursor: pointer; padding: 10px 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; list-style-position: inside; }
+.obs-details summary::marker { color: var(--muted); }
+.obs-details[open] summary { color: var(--ink); }
+.obs-details .obs-list { max-height: 220px; overflow-y: auto; padding-right: 4px; }
 .obs-list { display: flex; flex-direction: column; gap: 2px; }
 .obs-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
 .obs-row .fk { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -680,12 +680,14 @@
     // последний раз. Без неё непонятно, свежий ли контакт в карточке.
     const obs = d.observations || [];
     const history = obs.length
-      ? '<div class="sec-label" style="margin-top:18px">История наблюдений</div>'
-        + '<div class="obs-list">' + obs.slice(0, 12).map((o) =>
+      ? '<details class="obs-details">'
+        + '<summary>История наблюдений (' + esc(obs.length) + ')</summary>'
+        + '<div class="obs-list">' + obs.map((o) =>
             '<div class="obs-row"><span class="fk">' + esc(o.kind) + ': ' + esc(o.value) + '</span>'
             + '<span class="fv">' + esc(String(o.first_seen || '').slice(0, 10))
             + ' — ' + esc(String(o.last_seen || '').slice(0, 10)) + '</span></div>'
           ).join('') + '</div>'
+        + '</details>'
       : '';
 
     return '<div class="modal-head"><div><h2>' + esc(d.name) + '</h2>'
