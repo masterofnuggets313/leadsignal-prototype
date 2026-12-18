@@ -1018,12 +1018,14 @@ def start_in_background(**kwargs) -> int:
         raise RunBusy("прогон уже идёт: дождитесь завершения или откройте выдачу из базы")
 
     try:
+        owner = kwargs.pop("owner", "")
         run_id = create_run(
             kwargs["query"],
             kwargs.get("area", "msk"),
             kwargs.get("pages", 3),
             kwargs.get("min_strength", "warm"),
             source=kwargs.get("source") or "",
+            owner=owner,
         )
     except Exception:
         _RUN_LOCK.release()

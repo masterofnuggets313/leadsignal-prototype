@@ -442,7 +442,8 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         # Источник прогона. Без него карточка прогона не знает, откуда пришли
         # компании, и интерфейс подсвечивает чип по умолчанию, а не тот,
         # которым пользовались. На демонстрации это путает.
-        "runs": [("source", "TEXT DEFAULT ''")],
+        "runs": [("source", "TEXT DEFAULT ''"), ("owner", "TEXT DEFAULT ''")],
+        "imports": [("owner", "TEXT DEFAULT ''")],
         "companies": [
             ("reuse_note", "TEXT DEFAULT ''"),
             # Поля карточки компании из ЕГРЮЛ. Раньше отрасль хранилась только
@@ -534,13 +535,14 @@ def _now() -> str:
 
 
 def create_run(
-    query: str, area: str, pages: int, min_strength: str, source: str = ""
+    query: str, area: str, pages: int, min_strength: str, source: str = "",
+    owner: str = "",
 ) -> int:
     with connect() as conn:
         cur = conn.execute(
-            "INSERT INTO runs (query, area, pages, min_strength, source, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, 'running', ?)",
-            (query, area, pages, min_strength, source or "", _now()),
+            "INSERT INTO runs (query, area, pages, min_strength, source, owner, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'running', ?)",
+            (query, area, pages, min_strength, source or "", owner or "", _now()),
         )
         return int(cur.lastrowid)
 
@@ -870,21 +872,27 @@ def list_views(email: str) -> list[dict]:
 
 
 def add_import(filename: str, file: str, mapping: dict, rows: int, loaded: int,
-               duplicates: int, errors: int, report_file: str) -> int:
+               duplicates: int, errors: int, report_file: str, owner: str = "") -> int:
     """Записать историю импорта исходной базы."""
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO imports (filename, file, mapping, rows, loaded, duplicates, errors,"
-            " report_file, created_at) VALUES (?,?,?,?,?,?,?,?,datetime('now'))",
+            " report_file, owner, created_at) VALUES (?,?,?,?,?,?,?,?,?,datetime('now'))",
             (filename, file, json.dumps(mapping, ensure_ascii=False), rows, loaded,
-             duplicates, errors, report_file),
+             duplicates, errors, report_file, owner or ""),
         )
         return int(cur.lastrowid)
 
 
-def list_imports(limit: int = 20) -> list[dict]:
+def list_imports(limit: int = 20, email: str = "") -> list[dict]:
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM imports ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        if email:
+            rows = conn.execute(
+                "SELECT * FROM imports WHERE owner = ? OR owner = '' ORDER BY id DESC LIMIT ?",
+                (email, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM imports ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -939,10 +947,36 @@ def company_observations(company_id: int) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def list_runs() -> list[dict]:
+def list_runs(email: str = "") -> list[dict]:
+    """Прогоны пользователя. Владелец '' — наследие до изоляции, видно всем."""
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
+        if email:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE owner = ? OR owner = '' ORDER BY id DESC", (email,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
     return [dict(r) for r in rows]
+
+
+def run_visible(run_id: int, email: str = "") -> bool:
+    """Можно ли пользователю видеть прогон: свой или без владельца."""
+    if not email:
+        return True
+    with connect() as conn:
+        row = conn.execute("SELECT owner FROM runs WHERE id = ?", (int(run_id),)).fetchone()
+    if row is None:
+        return False
+    return (row["owner"] or "") in ("", email)
+
+
+def company_run_owner(company_id: int) -> str:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT r.owner FROM companies c JOIN runs r ON r.id = c.run_id WHERE c.id = ?",
+            (int(company_id),),
+        ).fetchone()
+    return (row["owner"] or "") if row else ""
 
 
 def get_run(run_id: int) -> dict | None:
@@ -951,9 +985,15 @@ def get_run(run_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def latest_run_id() -> int | None:
+def latest_run_id(email: str = "") -> int | None:
     with connect() as conn:
-        row = conn.execute("SELECT id FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        if email:
+            row = conn.execute(
+                "SELECT id FROM runs WHERE owner = ? OR owner = '' ORDER BY id DESC LIMIT 1",
+                (email,),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT id FROM runs ORDER BY id DESC LIMIT 1").fetchone()
     return int(row["id"]) if row else None
 
 
@@ -2018,7 +2058,7 @@ def count_base_companies() -> int:
 
 
 def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0,
-                        ids: list[int] | None = None) -> list[dict]:
+                        ids: list[int] | None = None, owner: str = "") -> list[dict]:
     """Компании из накопленной базы — по одной строке на домен.
 
     Это выдача «без сбора»: если десять клиентов просят одно и то же, все
@@ -2049,24 +2089,26 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0,
             # после всех фильтров. Повторять фильтрацию на сервере значило бы
             # завести вторую копию правил и однажды разойтись с первой.
             marks = ",".join("?" * len(ids))
+            owner_sql = " AND (r.owner = ? OR r.owner = '')" if owner else ""
             rows = conn.execute(
                 "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
                 "       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
-                f" WHERE c.id IN ({marks})"
+                f" WHERE c.id IN ({marks}){owner_sql}"
                 " ORDER BY c.id DESC",
-                tuple(int(i) for i in ids),
+                tuple(int(i) for i in ids) + ((owner,) if owner else ()),
             ).fetchall()
             family = _company_family(conn, [row["id"] for row in rows])
         elif run_id:
+            owner_sql = " AND (r.owner = ? OR r.owner = '')" if owner else ""
             rows = conn.execute(
                 "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
                 "       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
-                " WHERE r.id = ?"
+                f" WHERE r.id = ?{owner_sql}"
                 " ORDER BY c.id DESC"
                 " LIMIT ?",
-                (int(run_id), fetch),
+                (int(run_id),) + ((owner,) if owner else ()) + (fetch,),
             ).fetchall()
             family = _company_family(conn, [row["id"] for row in rows])
         else:
@@ -2076,6 +2118,7 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0,
                 f"       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, {key} AS base_key, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
                 " WHERE r.status = 'done'"
+                + (" AND (r.owner = ? OR r.owner = '')" if owner else "") +
                 # Оставляем только самый свежий снимок каждой карточки.
                 "   AND NOT EXISTS ("
                 "     SELECT 1 FROM companies c2 JOIN runs r2 ON c2.run_id = r2.id"
@@ -2085,7 +2128,7 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0,
                 "   )"
                 " ORDER BY r.created_at DESC, c.id DESC"
                 " LIMIT ?",
-                (fetch,),
+                ((owner,) if owner else ()) + (fetch,),
             ).fetchall()
             keys = sorted({row["base_key"] for row in rows if row["base_key"]})
             family = _key_family(conn, keys)
@@ -2160,7 +2203,7 @@ def _source_of(channels: list[dict]) -> str:
 
 
 def export_rows(query: str = "", limit: int = 500, run_id: int = 0,
-                ids: list[int] | None = None) -> list[dict]:
+                ids: list[int] | None = None, owner: str = "") -> list[dict]:
     """База ЛПР в виде таблицы: строка — человек, колонки — каналы.
 
     `run_id` выгружает ровно то, что человек видит на экране после прогона.
@@ -2179,7 +2222,7 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0,
     Строка сортируется по температуре: горячие наверху. Клиент открывает файл
     и сразу видит, с кого начинать, а не алфавитный список.
     """
-    companies = list_base_companies(limit=limit, query=query, run_id=run_id, ids=ids)
+    companies = list_base_companies(limit=limit, query=query, run_id=run_id, ids=ids, owner=owner)
     if not companies:
         return []
     with connect() as conn:
@@ -2602,7 +2645,7 @@ def job_stats(run_id: int) -> dict:
 
 
 def export_xlsx(query: str = "", limit: int = 500, run_id: int = 0,
-                ids: list[int] | None = None) -> bytes:
+                ids: list[int] | None = None, owner: str = "") -> bytes:
     """XLSX с отдельными листами по ТЗ: компании, люди, связи, контакты,
     доказательства, источники, ошибки обработки.
 
@@ -2613,7 +2656,7 @@ def export_xlsx(query: str = "", limit: int = 500, run_id: int = 0,
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
 
-    rows = export_rows(query=query, limit=limit, run_id=run_id, ids=ids)
+    rows = export_rows(query=query, limit=limit, run_id=run_id, ids=ids, owner=owner)
     company_ids = sorted({int(r["company_id"]) for r in rows if r.get("company_id")})
 
     wb = Workbook()

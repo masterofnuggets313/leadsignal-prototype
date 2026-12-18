@@ -190,7 +190,7 @@ async def import_run(request: Request, file: UploadFile = File(...), mapping: st
     import_id = store.add_import(
         filename=file.filename or "", file=target.name, mapping=mapping_dict,
         rows=result["rows"], loaded=result["loaded"], duplicates=result["duplicates"],
-        errors=result["errors"], report_file=report_target.name,
+        errors=result["errors"], report_file=report_target.name, owner=_email(request),
     )
     return {
         "id": import_id, "file": target.name, "rows": result["rows"],
@@ -201,14 +201,14 @@ async def import_run(request: Request, file: UploadFile = File(...), mapping: st
 
 
 @app.get("/api/import/history")
-def import_history() -> list[dict]:
-    return store.list_imports()
+def import_history(request: Request) -> list[dict]:
+    return store.list_imports(email=_email(request))
 
 
 @app.get("/api/import/report/{import_id}")
-def import_report(import_id: int) -> FileResponse:
+def import_report(import_id: int, request: Request) -> FileResponse:
     record = store.get_import(import_id)
-    if not record:
+    if not record or (record.get("owner") or "") not in ("", _email(request)):
         raise HTTPException(404, "импорт не найден")
     name = record.get("report_file") or ""
     path = UPLOAD_DIR / name
@@ -232,6 +232,11 @@ def _startup() -> None:
 # каждый маршрут /api, требует куку. Забыть закрыть новый маршрут нельзя —
 # он закрыт по умолчанию, открывать приходится руками.
 OPEN_PATHS = ("/login", "/api/health", "/favicon.ico")
+
+def _email(request: Request) -> str:
+    """Почта текущего пользователя — её ставит middleware после проверки куки."""
+    return getattr(request.state, "email", "") or ""
+
 
 
 @app.middleware("http")
@@ -365,13 +370,13 @@ def health() -> dict:
 
 
 @app.get("/api/runs")
-def runs() -> list[dict]:
-    return store.list_runs()
+def runs(request: Request) -> list[dict]:
+    return store.list_runs(_email(request))
 
 
 @app.get("/api/runs/latest")
-def latest() -> dict:
-    run_id = store.latest_run_id()
+def latest(request: Request) -> dict:
+    run_id = store.latest_run_id(_email(request))
     if run_id is None:
         return {"run": None, "stats": None}
     run = store.get_run(run_id)
@@ -379,7 +384,9 @@ def latest() -> dict:
 
 
 @app.get("/api/runs/{run_id}")
-def get_run(run_id: int) -> dict:
+def get_run(run_id: int, request: Request) -> dict:
+    if not store.run_visible(run_id, _email(request)):
+        raise HTTPException(404, "прогон не найден")
     run = store.get_run(run_id)
     if not run:
         raise HTTPException(404, "прогон не найден")
@@ -387,8 +394,10 @@ def get_run(run_id: int) -> dict:
 
 
 @app.post("/api/runs/{run_id}/cancel")
-def cancel_run(run_id: int) -> dict:
+def cancel_run(run_id: int, request: Request) -> dict:
     """Остановить прогон: цикл проверит флаг на следующей компании."""
+    if not store.run_visible(run_id, _email(request)):
+        raise HTTPException(404, "прогон не найден")
     run = store.get_run(run_id)
     if not run:
         raise HTTPException(404, "прогон не найден")
@@ -402,14 +411,16 @@ def cancel_run(run_id: int) -> dict:
 
 
 @app.get("/api/runs/{run_id}/jobs")
-def run_jobs(run_id: int) -> dict:
+def run_jobs(run_id: int, request: Request) -> dict:
     """Задания обработки прогона: статусы, попытки, ошибки."""
+    if not store.run_visible(run_id, _email(request)):
+        raise HTTPException(404, "прогон не найден")
     return {"stats": store.job_stats(run_id), "jobs": store.list_jobs(run_id, limit=500)}
 
 
 @app.get("/api/runs/{run_id}/leads")
-def leads(run_id: int) -> list[dict]:
-    if not store.get_run(run_id):
+def leads(run_id: int, request: Request) -> list[dict]:
+    if not store.run_visible(run_id, _email(request)) or not store.get_run(run_id):
         raise HTTPException(404, "прогон не найден")
     rows = store.list_leads(run_id)
     index = _notice_index()
@@ -506,9 +517,10 @@ def plan_view(query: str = "", region: str = "", city: str = "", source: str = "
 
 
 @app.post("/api/runs")
-def start_run(payload: RunRequest) -> dict:
+def start_run(payload: RunRequest, request: Request) -> dict:
     try:
         run_id = runner.start_in_background(
+            owner=_email(request),
             query=payload.query,
             area=payload.area,
             pages=payload.pages,
@@ -538,7 +550,10 @@ def _resolve_upload(name: str) -> str:
 
 
 @app.get("/api/leads/{company_id}")
-def lead(company_id: int) -> dict:
+def lead(company_id: int, request: Request) -> dict:
+    owner = store.company_run_owner(company_id)
+    if owner not in ("", _email(request)):
+        raise HTTPException(404, "компания не найдена")
     data = store.get_lead(company_id)
     if not data:
         raise HTTPException(404, "компания не найдена")
@@ -598,7 +613,7 @@ class VerdictRequest(BaseModel):
 
 
 @app.get("/api/export")
-def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: int = 0):
+def export_base(request: Request, query: str = "", limit: int = 500, format: str = "csv", run_id: int = 0):
     """База ЛПР по запросу: строка — человек, колонки — каналы.
 
     Это тот самый ответ, ради которого всё делается: «дай базу по нише».
@@ -606,7 +621,7 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: 
     `run_id` выгружает ровно тот прогон, который открыт на экране.
     """
     limit = max(1, min(limit, 5000))
-    rows = store.export_rows(query=query, limit=limit, run_id=run_id)
+    rows = store.export_rows(query=query, limit=limit, run_id=run_id, owner=_email(request))
 
     if format == "json":
         return {
@@ -659,11 +674,11 @@ class ExportSelected(BaseModel):
 
 
 @app.get("/api/export/xlsx")
-def export_xlsx_base(query: str = "", limit: int = 500, run_id: int = 0):
+def export_xlsx_base(request: Request, query: str = "", limit: int = 500, run_id: int = 0):
     """XLSX-выгрузка: отдельные листы по ТЗ — компании, люди, связи, контакты,
     доказательства, источники, ошибки обработки."""
     limit = max(1, min(limit, 5000))
-    content = store.export_xlsx(query=query, limit=limit, run_id=run_id)
+    content = store.export_xlsx(query=query, limit=limit, run_id=run_id, owner=_email(request))
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -672,10 +687,10 @@ def export_xlsx_base(query: str = "", limit: int = 500, run_id: int = 0):
 
 
 @app.post("/api/export/selected/xlsx")
-def export_selected_xlsx(payload: ExportSelected) -> Response:
+def export_selected_xlsx(payload: ExportSelected, request: Request) -> Response:
     """XLSX ровно по выбранным на экране строкам."""
     ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
-    content = store.export_xlsx(ids=ids, limit=max(len(ids), 1)) if ids else store.export_xlsx(limit=1)
+    content = store.export_xlsx(ids=ids, limit=max(len(ids), 1), owner=_email(request)) if ids else store.export_xlsx(limit=1)
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -684,7 +699,7 @@ def export_selected_xlsx(payload: ExportSelected) -> Response:
 
 
 @app.post("/api/export/selected")
-def export_selected(payload: ExportSelected) -> Response:
+def export_selected(payload: ExportSelected, request: Request) -> Response:
     """Выгрузка ровно тех строк, что на экране.
 
     Клиент присылает id после всех фильтров, а не набор условий. Повторять
@@ -693,7 +708,7 @@ def export_selected(payload: ExportSelected) -> Response:
     в фильтре «ниша + город».
     """
     ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
-    rows = store.export_rows(ids=ids, limit=max(len(ids), 1)) if ids else []
+    rows = store.export_rows(ids=ids, limit=max(len(ids), 1), owner=_email(request)) if ids else []
 
     buffer = io.StringIO()
     buffer.write("\ufeff")
