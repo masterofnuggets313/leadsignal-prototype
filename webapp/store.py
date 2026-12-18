@@ -233,12 +233,112 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS person_companies (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id   INTEGER NOT NULL REFERENCES people(id),
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    role        TEXT DEFAULT '',
+    link_type   TEXT DEFAULT 'works',
+    date_from   TEXT DEFAULT '',
+    date_to     TEXT DEFAULT '',
+    source      TEXT DEFAULT '',
+    confidence  REAL DEFAULT 0,
+    actual      INTEGER DEFAULT 1,
+    updated_at  TEXT DEFAULT '',
+    UNIQUE(person_id, company_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,
+    raw_value        TEXT DEFAULT '',
+    value            TEXT DEFAULT '',
+    check_status     TEXT DEFAULT 'unchecked',
+    ownership_status TEXT DEFAULT 'unknown',
+    source_kind      TEXT DEFAULT '',
+    source_url       TEXT DEFAULT '',
+    first_seen       TEXT DEFAULT '',
+    last_checked     TEXT DEFAULT '',
+    note             TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_value ON contacts(kind, value);
+
+CREATE TABLE IF NOT EXISTS contact_links (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id  INTEGER NOT NULL REFERENCES contacts(id),
+    entity_type TEXT NOT NULL,
+    entity_id   INTEGER NOT NULL,
+    role        TEXT DEFAULT 'owner',
+    confidence  REAL DEFAULT 0,
+    UNIQUE(contact_id, entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS evidences (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type  TEXT NOT NULL,
+    entity_id    INTEGER NOT NULL,
+    fact         TEXT DEFAULT '',
+    source_name  TEXT DEFAULT '',
+    source_type  TEXT DEFAULT '',
+    url          TEXT DEFAULT '',
+    quote        TEXT DEFAULT '',
+    context      TEXT DEFAULT '',
+    method       TEXT DEFAULT '',
+    match_basis  TEXT DEFAULT '',
+    reliability  TEXT DEFAULT '',
+    published_at TEXT DEFAULT '',
+    received_at  TEXT DEFAULT '',
+    checked_at   TEXT DEFAULT '',
+    extra        TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_evidences_entity ON evidences(entity_type, entity_id);
+
+CREATE TABLE IF NOT EXISTS sources (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT UNIQUE NOT NULL,
+    kind       TEXT DEFAULT '',
+    adapter    TEXT DEFAULT '',
+    status     TEXT DEFAULT 'ok',
+    note       TEXT DEFAULT '',
+    limits     TEXT DEFAULT '',
+    cost       TEXT DEFAULT '',
+    calls      INTEGER DEFAULT 0,
+    ok_calls   INTEGER DEFAULT 0,
+    errors     INTEGER DEFAULT 0,
+    total_ms   INTEGER DEFAULT 0,
+    last_call  TEXT DEFAULT '',
+    updated_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id       INTEGER,
+    company_id   INTEGER,
+    company_name TEXT DEFAULT '',
+    company_key  TEXT DEFAULT '',
+    stage        TEXT DEFAULT 'pending',
+    step         TEXT DEFAULT '',
+    attempts     INTEGER DEFAULT 0,
+    max_attempts INTEGER DEFAULT 3,
+    error        TEXT DEFAULT '',
+    created_at   TEXT DEFAULT '',
+    started_at   TEXT DEFAULT '',
+    finished_at  TEXT DEFAULT '',
+    worker       TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_run ON jobs(run_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_stage ON jobs(stage);
+"""
+
+
 def init_db() -> None:
     with connect() as conn:
         # WAL, а не delete: читатели не блокируют писателя. Прогон пишет
         # карточки, интерфейс в это же время читает прогресс.
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA_V2)
         _ensure_columns(conn)
         _backfill_run_source(conn)
         _backfill_dates(conn)
@@ -541,6 +641,22 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                     channel.last_checked_at or (_now() if channel.check_note else ""),
                 ),
             )
+            # Тот же контакт в самостоятельной сущности: один номер может быть
+            # связан и с компанией, и с человеком.
+            check_status = (
+                "format_ok" if channel.is_valid
+                else ("invalid" if channel.check_note else "unchecked")
+            )
+            ownership = (
+                "confirmed" if (channel.is_valid and not channel.guessed) else "unknown"
+            )
+            add_contact(
+                conn, channel.kind, channel.value, channel.value,
+                check_status=check_status, ownership_status=ownership,
+                source_kind=channel.source_kind, source_url=channel.source_url,
+                note=channel.check_note or "",
+                entity_type="company", entity_id=company_id, role="company",
+            )
         # Каналы компании попадают в журнал сразу, тем же соединением.
         # Люди добавляются отдельным вызовом из `add_person`: на момент
         # сохранения компании их ещё нет.
@@ -593,6 +709,35 @@ def add_person(company_id: int, person, resolution) -> int:
                 "INSERT INTO evidence (person_id, source_kind, url, quote)"
                 " VALUES (?,?,?,?)",
                 (person_id, item.source_kind, item.url, item.quote),
+            )
+
+        # Модель ТЗ: связь человек↔компания (многие-ко-многим), самостоятельные
+        # контакты и доказательства с методом и основанием сопоставления.
+        link_person_company(conn, person_id, company_id, role=person.role or "",
+                            link_type="works", source="pipeline",
+                            confidence=float(resolution.score or 0), actual=1)
+        for channel in person.channels:
+            check_status = (
+                "format_ok" if channel.is_valid
+                else ("invalid" if channel.check_note else "unchecked")
+            )
+            ownership = (
+                "unconfirmed" if channel.guessed
+                else ("confirmed" if channel.is_valid else "unknown")
+            )
+            add_contact(
+                conn, channel.kind, channel.value, channel.value,
+                check_status=check_status, ownership_status=ownership,
+                source_kind=channel.source_kind, source_url=channel.source_url,
+                note=channel.check_note or "",
+                entity_type="person", entity_id=person_id,
+                role="possible" if channel.guessed else "owner",
+            )
+        for item in person.evidence:
+            add_evidence(
+                conn, "person", person_id, fact="channel",
+                source_name=item.source_kind, source_type=item.source_kind,
+                url=item.url, quote=item.quote, method="pipeline",
             )
         # Человек и его каналы — в журнал наблюдений. Именно эта строка
         # отвечает на вопрос «когда появился закупщик и когда он сменился».
@@ -2209,3 +2354,180 @@ EXPORT_COLUMNS = [
 
 # Порядок в выгрузке: клиент открывает файл и начинает сверху.
 TIER_SORT = {"Горячий": 0, "Тёплый": 1, "Холодный": 2, "Нет данных": 3}
+
+
+# --------------------------------------------------------------- модель данных
+# PersonCompany (человек ↔ компания, многие-ко-многим), Contact (самостоятельный
+# контакт, может быть связан с несколькими людьми и компаниями), Evidence
+# (доказательство с датами и основанием), Source (реестр источников), Job
+# (задание обработки). Старые таблицы не тронуты — они читаются интерфейсом.
+
+def link_person_company(conn, person_id: int, company_id: int, role: str = "",
+                        link_type: str = "works", source: str = "",
+                        confidence: float = 0.0, actual: int = 1) -> None:
+    conn.execute(
+        "INSERT INTO person_companies (person_id, company_id, role, link_type, source,"
+        " confidence, actual, updated_at) VALUES (?,?,?,?,?,?,?,datetime('now'))"
+        " ON CONFLICT(person_id, company_id, role) DO UPDATE SET"
+        " link_type=excluded.link_type, source=excluded.source,"
+        " confidence=excluded.confidence, actual=excluded.actual, updated_at=datetime('now')",
+        (person_id, company_id, role or "", link_type or "works", source or "",
+         round(float(confidence or 0), 3), 1 if actual else 0),
+    )
+
+
+def add_contact(conn, kind: str, raw_value: str, value: str,
+                check_status: str = "unchecked", ownership_status: str = "unknown",
+                source_kind: str = "", source_url: str = "", note: str = "",
+                entity_type: str = "", entity_id: int | None = None,
+                role: str = "owner") -> int:
+    """Найти или создать контакт и связать его с сущностью.
+
+    Один и тот же номер может принадлежать человеку и компании — строка
+    контакта одна, а связей несколько (contact_links).
+    """
+    row = conn.execute("SELECT id FROM contacts WHERE kind = ? AND value = ?",
+                       (kind, value)).fetchone()
+    if row:
+        contact_id = int(row["id"])
+        conn.execute("UPDATE contacts SET last_checked = datetime('now') WHERE id = ?", (contact_id,))
+    else:
+        cur = conn.execute(
+            "INSERT INTO contacts (kind, raw_value, value, check_status, ownership_status,"
+            " source_kind, source_url, first_seen, last_checked, note)"
+            " VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'),?)",
+            (kind, raw_value or value, value, check_status, ownership_status,
+             source_kind, source_url, note or ""),
+        )
+        contact_id = int(cur.lastrowid)
+    if entity_type and entity_id:
+        conn.execute(
+            "INSERT OR IGNORE INTO contact_links (contact_id, entity_type, entity_id, role)"
+            " VALUES (?,?,?,?)",
+            (contact_id, entity_type, int(entity_id), role or "owner"),
+        )
+    return contact_id
+
+
+def add_evidence(conn, entity_type: str, entity_id: int, fact: str = "",
+                 source_name: str = "", source_type: str = "", url: str = "",
+                 quote: str = "", context: str = "", method: str = "",
+                 match_basis: str = "", reliability: str = "",
+                 published_at: str = "") -> int:
+    cur = conn.execute(
+        "INSERT INTO evidences (entity_type, entity_id, fact, source_name, source_type,"
+        " url, quote, context, method, match_basis, reliability, published_at, received_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+        (entity_type, int(entity_id), fact or "", source_name or "", source_type or "",
+         url or "", quote or "", context or "", method or "", match_basis or "",
+         reliability or "", published_at or ""),
+    )
+    return int(cur.lastrowid)
+
+
+# Реестр источников: имя, тип, адаптер, статус, примечание.
+SOURCE_DEFAULTS = (
+    ("dadata", "registry", "leadgen/dadata.py", "ok", "ЕГРЮЛ по ИНН: реквизиты, руководитель", "", "бесплатный тариф"),
+    ("fns", "registry", "leadgen/fns.py", "ok", "Реестр ФНС/МСП по ОКВЭД и региону", "капча по IP", "бесплатно"),
+    ("eis", "tenders", "leadgen/tenders.py", "ok", "Закупки ЕИС: контактное лицо, почта, телефон", "", "бесплатно"),
+    ("website", "site", "leadgen/sources.py", "ok", "Сайт компании: ФИО, роли, контакты", "", "бесплатно"),
+    ("firecrawl", "search", "leadgen/firecrawl.py", "ok", "Поиск сайта и новостей", "1000 кредитов/мес бесплатно", "ключ FIRECRAWL_API_KEY"),
+    ("hh", "jobs", "leadgen/hh.py", "ok", "Вакансии hh: маркер активности", "", "бесплатно"),
+    ("telegram", "messenger", "leadgen/telegram_userbot.py", "ok", "Telegram по ФИО и номеру (userbot)", "лимиты аккаунта", "бесплатно"),
+    ("whatsapp", "messenger", "leadgen/whatsapp.py", "ok", "Проверка номера в WhatsApp", "", "бесплатно"),
+    ("vk", "social", "leadgen/vk.py", "needs_key", "Профили VK", "", "нужен токен VK API"),
+    ("dadata_contacts", "contacts", "leadgen/dadata.py", "needs_key", "Личные контакты ЛПР (Подбор персоналии)", "", "платный"),
+    ("dadata_email", "verify", "leadgen/verify.py", "needs_key", "Проверка почты DaData", "", "20 коп./адрес"),
+    ("kontur", "registry", "leadgen/providers.py", "needs_key", "Контур.Фокус (провайдер юрлиц)", "", "платный"),
+)
+
+
+def seed_sources() -> None:
+    """Заполнить реестр источников статусами по умолчанию (идемпотентно)."""
+    with connect() as conn:
+        for name, kind, adapter, status, note, limits, cost in SOURCE_DEFAULTS:
+            conn.execute(
+                "INSERT INTO sources (name, kind, adapter, status, note, limits, cost, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,datetime('now'))"
+                " ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, adapter=excluded.adapter,"
+                " status=excluded.status, note=excluded.note, limits=excluded.limits,"
+                " cost=excluded.cost, updated_at=datetime('now')",
+                (name, kind, adapter, status, note, limits, cost),
+            )
+
+
+def note_source_call(name: str, ok: bool = True, ms: int = 0) -> None:
+    """Учесть обращение к источнику: вызовы, ошибки, время."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO sources (name, calls, ok_calls, errors, total_ms, last_call, updated_at)"
+            " VALUES (?,1,?,?,?,datetime('now'),datetime('now'))"
+            " ON CONFLICT(name) DO UPDATE SET calls=calls+1, ok_calls=ok_calls+?,"
+            " errors=errors+?, total_ms=total_ms+?, last_call=datetime('now'),"
+            " updated_at=datetime('now')",
+            (name, 1 if ok else 0, 0 if ok else 1, int(ms or 0),
+             1 if ok else 0, 0 if ok else 1, int(ms or 0)),
+        )
+
+
+def list_sources() -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM sources ORDER BY name").fetchall()
+    return [dict(row) for row in rows]
+
+
+def set_source_status(name: str, status: str, note: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE sources SET status = ?, note = CASE WHEN ? != '' THEN ? ELSE note END,"
+            " updated_at = datetime('now') WHERE name = ?",
+            (status, note, note, name),
+        )
+
+
+def create_job(run_id: int, company_name: str, company_key: str = "",
+               company_id: int | None = None, max_attempts: int = 3) -> int:
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO jobs (run_id, company_id, company_name, company_key, max_attempts,"
+            " created_at) VALUES (?,?,?,?,?,datetime('now'))",
+            (run_id, company_id, company_name or "", company_key or "", int(max_attempts)),
+        )
+        return int(cur.lastrowid)
+
+
+def list_jobs(run_id: int | None = None, limit: int = 100) -> list[dict]:
+    with connect() as conn:
+        if run_id:
+            rows = conn.execute("SELECT * FROM jobs WHERE run_id = ? ORDER BY id DESC LIMIT ?",
+                                (int(run_id), limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_next_job(worker: str = "") -> dict | None:
+    """Взять одно задание в работу: pending или упавшее с остатком попыток."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE stage = 'pending' AND attempts < max_attempts"
+            " ORDER BY id LIMIT 1"
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE jobs SET stage = 'running', attempts = attempts + 1,"
+            " started_at = datetime('now'), worker = ? WHERE id = ?",
+            (worker or "", row["id"]),
+        )
+        fresh = conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone()
+        return dict(fresh) if fresh else None
+
+
+def finish_job(job_id: int, stage: str = "done", error: str = "", step: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET stage = ?, error = ?, step = CASE WHEN ? != '' THEN ? ELSE step END,"
+            " finished_at = datetime('now') WHERE id = ?",
+            (stage, error or "", step, step, int(job_id)),
+        )

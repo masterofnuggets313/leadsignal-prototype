@@ -220,6 +220,7 @@ def import_report(import_id: int) -> FileResponse:
 @app.on_event("startup")
 def _startup() -> None:
     store.init_db()
+    store.seed_sources()
     auth.init()
     # Прогон, переживший падение процесса, навсегда остается в running, и
     # интерфейс опрашивает его бесконечно. В свежем процессе идти нечему.
@@ -391,6 +392,12 @@ def leads(run_id: int) -> list[dict]:
     rows = store.list_leads(run_id)
     index = _notice_index()
     return [_attach_notice(row, index) for row in rows]
+
+
+@app.get("/api/sources")
+def sources_list() -> list[dict]:
+    """Реестр источников: статус, лимиты, стоимость, статистика обращений."""
+    return store.list_sources()
 
 
 @app.get("/api/geo")
