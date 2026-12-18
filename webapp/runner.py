@@ -51,6 +51,7 @@ class RunBusy(RuntimeError):
 
 from store import (  # noqa: E402
     add_company,
+    add_news_publication,
     add_person,
     apply_verdicts_to_company,
     cancel_run_jobs,
@@ -165,41 +166,60 @@ def _reverse_lookup(resolution, signal) -> None:
 
 
 def _enrich_news(run_id: int, cfg: dict) -> int:
-    """Новости как повод: свежие публикации о компании (Firecrawl Search).
+    """Новости: публикации о компании + повод «новость».
 
-    Только для компаний без повода: закупка и вакансия сильнее новости.
-    Ссылка и заголовок кладутся в trigger_url/trigger_title.
+    Ищем по всем компаниям прогона (не только без повода): публикации
+    складываются в news_publications, а повод ставится только тем, у кого
+    другого повода нет — закупка и вакансия сильнее новости.
     """
     if not (cfg.get("sources") or {}).get("news", True):
         return 0
     try:
         from leadgen import news as news_mod
+        from leadgen import news_ai
+        from leadgen import news_sources
+
+        searcher = lambda q, limit=5: news_sources.search_all(q, limit, cfg)
 
         with connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, inn, domain FROM companies"
-                " WHERE run_id = ? AND coalesce(trigger_type, '') = ''",
+                "SELECT id, name, inn, domain, trigger_type FROM companies WHERE run_id = ?",
                 (run_id,),
             ).fetchall()
         if not rows:
             return 0
-        progress(run_id, f"Новости как повод: проверяю {len(rows)} компаний…")
+        progress(run_id, f"Новости: проверяю {len(rows)} компаний…")
         found = 0
+        publications = 0
         for row in rows:
-            item = news_mod.find_news(
-                row["name"] or "", row["inn"] or "", row["domain"] or "", today=date.today()
+            items = news_mod.find_publications(
+                row["name"] or "", row["inn"] or "", row["domain"] or "",
+                searcher=searcher, today=date.today(),
             )
-            if not item:
+            if not items:
                 continue
-            with connect() as conn:
-                conn.execute(
-                    "UPDATE companies SET trigger_type = 'news', trigger_date = ?,"
-                    " trigger_url = ?, trigger_title = ? WHERE id = ?",
-                    (item.get("date") or "", item["url"], item["title"], row["id"]),
+            for item in items:
+                ai = news_ai.analyze(item, row["name"] or "", cfg)
+                add_news_publication(
+                    row["id"], run_id, item["title"], item["url"],
+                    source="news", snippet=item.get("description", ""),
+                    published_at=item.get("date", ""),
+                    event_type=(ai or {}).get("event_type", ""),
+                    relevance=(ai or {}).get("relevant"),
+                    analyzed=1 if ai else 0,
                 )
-            found += 1
-        if found:
-            progress(run_id, f"Новости как повод: найдено {found}")
+                publications += 1
+            if (row["trigger_type"] or "") == "":
+                first = items[0]
+                with connect() as conn:
+                    conn.execute(
+                        "UPDATE companies SET trigger_type = 'news', trigger_date = ?,"
+                        " trigger_url = ?, trigger_title = ? WHERE id = ?",
+                        (first.get("date") or "", first["url"], first["title"], row["id"]),
+                    )
+                found += 1
+        if found or publications:
+            progress(run_id, f"Новости: поводов {found}, публикаций {publications}")
         return found
     except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
         log.warning("новости не сработали: %s", exc)

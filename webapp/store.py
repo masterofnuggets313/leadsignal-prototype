@@ -311,6 +311,22 @@ CREATE TABLE IF NOT EXISTS sources (
     updated_at TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS news_publications (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id   INTEGER NOT NULL REFERENCES companies(id),
+    run_id       INTEGER,
+    title        TEXT DEFAULT '',
+    url          TEXT DEFAULT '',
+    source       TEXT DEFAULT '',
+    snippet      TEXT DEFAULT '',
+    published_at TEXT DEFAULT '',
+    found_at     TEXT DEFAULT '',
+    event_type   TEXT DEFAULT '',
+    relevance    REAL,
+    analyzed     INTEGER DEFAULT 0,
+    UNIQUE(company_id, url)
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id       INTEGER,
@@ -2731,3 +2747,36 @@ def export_xlsx(query: str = "", limit: int = 500, run_id: int = 0,
     buffer = _io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()
+
+
+def add_news_publication(company_id: int, run_id: int | None, title: str, url: str,
+                         source: str = "", snippet: str = "", published_at: str = "",
+                         event_type: str = "", relevance: float | None = None,
+                         analyzed: int = 0) -> int:
+    """Сохранить публикацию о компании (дубли по URL отсекаются)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO news_publications (company_id, run_id, title, url, source, snippet,"
+            " published_at, found_at, event_type, relevance, analyzed)"
+            " VALUES (?,?,?,?,?,?,?,datetime('now'),?,?,?)"
+            " ON CONFLICT(company_id, url) DO UPDATE SET title=excluded.title,"
+            " snippet=excluded.snippet, published_at=excluded.published_at,"
+            " event_type=CASE WHEN excluded.event_type != '' THEN excluded.event_type ELSE event_type END,"
+            " relevance=COALESCE(excluded.relevance, relevance), analyzed=excluded.analyzed",
+            (int(company_id), run_id, title or "", url or "", source or "", snippet or "",
+             published_at or "", event_type or "", relevance, 1 if analyzed else 0),
+        )
+        row = conn.execute(
+            "SELECT id FROM news_publications WHERE company_id = ? AND url = ?",
+            (int(company_id), url or ""),
+        ).fetchone()
+        return int(row["id"]) if row else 0
+
+
+def list_news_publications(company_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM news_publications WHERE company_id = ? ORDER BY published_at DESC, id DESC",
+            (int(company_id),),
+        ).fetchall()
+    return [dict(row) for row in rows]

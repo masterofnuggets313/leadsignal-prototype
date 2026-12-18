@@ -108,6 +108,75 @@ def _is_own_site(url: str, domain: str) -> bool:
     return host == dom or host.endswith("." + dom) or dom in host
 
 
+def _match_hit(hit: dict, tokens: list[str], domain: str, today: date | None,
+               max_age_days: int) -> dict | None:
+    """Проверить одну выдачу: подходит ли она под правила новости о компании."""
+    url = (hit.get("url") or "").strip()
+    title = (hit.get("title") or "").strip()
+    desc = (hit.get("description") or "").strip()
+    if not url or not title:
+        return None
+    if not is_news_source(url) or not is_news_url(url) or _is_own_site(url, domain):
+        return None
+    if _REGISTRY_RE.search(title) or "/tag/" in url or "/tags/" in url:
+        return None
+    # Название компании должно быть в заголовке, а не только в сниппете:
+    # иначе под «новость» попадает случайное упоминание.
+    title_l = title.lower()
+    if tokens and not all(t in title_l for t in tokens):
+        return None
+    published = str(hit.get("publishedDate") or hit.get("date") or "")
+    when = parse_date(published) or parse_date(title + " " + desc)
+    if when and today:
+        try:
+            age = (today - date.fromisoformat(when)).days
+            if age < 0 or age > max_age_days:
+                return None
+        except ValueError:
+            pass
+    return {"title": title[:200], "url": url, "date": when, "description": desc[:300]}
+
+
+def find_publications(
+    name: str,
+    inn: str = "",
+    domain: str = "",
+    searcher=None,
+    today: date | None = None,
+    limit: int = 6,
+    max_age_days: int = 365,
+) -> list[dict]:
+    """Найти публикации о компании. Список {title, url, date, description}.
+
+    Раньше возвращалась одна первая ссылка. Теперь — все подходящие из
+    выдачи: у компании может быть несколько событий, и терять их незачем.
+    Дубли по URL отсекаются.
+    """
+    name = (name or "").strip()
+    if not name:
+        return []
+    searcher = searcher or firecrawl.search
+    tokens = _tokens(name)
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for query in (f'"{name}" новости', f'"{name}" {inn}'.strip()):
+        try:
+            hits = searcher(query, limit=limit) or []
+        except Exception as exc:  # noqa: BLE001 — поиск может упасть
+            log.warning("поиск новостей «%s»: %s", query[:50], exc)
+            continue
+        for hit in hits:
+            item = _match_hit(hit, tokens, domain, today, max_age_days)
+            if item is None or item["url"] in seen:
+                continue
+            seen.add(item["url"])
+            out.append(item)
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
 def find_news(
     name: str,
     inn: str = "",
@@ -117,42 +186,9 @@ def find_news(
     limit: int = 6,
     max_age_days: int = 365,
 ) -> dict | None:
-    """Найти свежую новость о компании. {title, url, date} или None."""
-    name = (name or "").strip()
-    if not name:
-        return None
-    searcher = searcher or firecrawl.search
-    tokens = _tokens(name)
-
-    for query in (f'"{name}" новости', f'"{name}" {inn}'.strip()):
-        try:
-            hits = searcher(query, limit=limit) or []
-        except Exception as exc:  # noqa: BLE001 — поиск может упасть
-            log.warning("поиск новостей «%s»: %s", query[:50], exc)
-            continue
-        for hit in hits:
-            url = (hit.get("url") or "").strip()
-            title = (hit.get("title") or "").strip()
-            desc = (hit.get("description") or "").strip()
-            if not url or not title:
-                continue
-            if not is_news_source(url) or not is_news_url(url) or _is_own_site(url, domain):
-                continue
-            if _REGISTRY_RE.search(title) or "/tag/" in url or "/tags/" in url:
-                continue
-            # Название компании должно быть в заголовке, а не только в сниппете:
-            # иначе под «новость» попадает случайное упоминание.
-            title_l = title.lower()
-            if tokens and not all(t in title_l for t in tokens):
-                continue
-            published = str(hit.get("publishedDate") or hit.get("date") or "")
-            when = parse_date(published) or parse_date(title + " " + desc)
-            if when and today:
-                try:
-                    age = (today - date.fromisoformat(when)).days
-                    if age < 0 or age > max_age_days:
-                        continue
-                except ValueError:
-                    pass
-            return {"title": title[:200], "url": url, "date": when}
-    return None
+    """Первая подходящая публикация — прежний контракт для вызывающего кода."""
+    items = find_publications(
+        name, inn, domain, searcher=searcher, today=today,
+        limit=limit, max_age_days=max_age_days,
+    )
+    return items[0] if items else None

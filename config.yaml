@@ -40,6 +40,7 @@ sources:
   render: true         # headless-браузер, если GET отдал заглушку
   site_search: true    # искать сайт компании поиском (Firecrawl), если его нет в карточке
   news: true           # новости как повод (Firecrawl Search)
+  news_adapters: [firecrawl]  # адаптеры поиска новостей: firecrawl, gdelt, rss
   activity: true       # hh-маркер активности: сводка «что происходит в компании»
   reverse_lookup: true # обратный поиск по исходным контактам: телефон→Telegram, почта→ФИО
   userbot: true        # поиск личного Telegram по ФИО (нужна сессия Telethon)
