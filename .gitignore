@@ -70,3 +70,8 @@ _2gis-probe.py
 _2gis.png
 _phone-probe.py
 _sbis.html
+
+# Бэкапы базы и извещения с контактными лицами — персональные данные
+*.bak*
+*.sqlite3.bak*
+data/tenders*.json
