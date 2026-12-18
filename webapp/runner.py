@@ -159,7 +159,7 @@ def _reverse_lookup(resolution, signal) -> None:
         username = (info or {}).get("username") or ""
         person.channels.append(Channel(
             kind="telegram", value=("@" + username) if username else title,
-            source_kind="reverse_phone", source_url="",
+            source_kind="reverse_phone", source_url="", source_value=number,
             is_valid=True, guessed=True, strength=2,
             check_note="номер из базы → аккаунт Telegram; ФИО совпало (вероятно)",
         ))

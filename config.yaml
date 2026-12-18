@@ -142,3 +142,16 @@ schedule:
   limit: 30
   min_strength: warm
   mode: auto
+
+# Финансовые показатели: выручка/прибыль по годам. Без ключа данные НЕ выдумываются.
+finance:
+  enabled: false
+  provider: ""          # dadata_extended / kontur / another adapter
+
+# Maigret: соцсети (Одноклассники, Instagram, Threads и др.).
+# Зарубежные сети — только через немецкий сервер, из РФ недоступны.
+maigret:
+  enabled: false
+  remote_cmd: ""        # SSH-команда до сервера с Maigret
+  timeout: 120
+  sites: [ok.ru, instagram.com, threads.net, vk.com, telegram.me, facebook.com, x.com, linkedin.com]

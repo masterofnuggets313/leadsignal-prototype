@@ -63,6 +63,17 @@ def main() -> int:
     # 5. Пустая выдача — None.
     eq(news.find_news("СТРОЙ-ДОС", "", searcher=lambda q, limit=5: []), None, "пустая выдача — None")
 
+    # Карточка каталога и страница «о компании» — не новость (проверка после 18.12).
+    truthy(not news.is_news_url("https://sfera.fm/companies/materialy-i-komplektuyushchie/oborudovanie/kompo"),
+           "каталог companies/ не новость")
+    truthy(not news.is_news_url("https://kompo.by/about"), "страница about не новость")
+    truthy(not news.is_news_url("https://www.novostroy-m.ru/kompanii/coldy/news"),
+           "ленда новостей не публикация")
+    truthy(not news.is_newsy("ООО Машиностроительное предприятие КОМПО", "https://sfera.fm/companies/x/kompo"),
+           "заголовок каталога не похож на событие")
+    truthy(news.is_newsy("«КОМПО» объявил о партнерстве", "https://www.rbc.ru/business/123"),
+           "заголовок о партнерстве новость")
+
     print(f"\nвсе проверки пройдены ({checks})")
     return 0
 

@@ -532,6 +532,20 @@
     return { cls: 'st-wait', label };
   }
 
+  const SOURCE_LABEL = {
+    userbot: 'Telegram userbot: найден по ФИО',
+    reverse_phone: 'обратный поиск по номеру телефона',
+    reverse_email: 'совпадение ФИО в адресе почты',
+    phone: 'номер телефона → аккаунт',
+    website: 'сайт компании',
+    email_pattern: 'шаблон почты домена (гипотеза)',
+    import: 'исходные данные из загруженной базы',
+    tenders: 'извещение ЕИС',
+    egrul: 'ЕГРЮЛ / DaData',
+    vk: 'VK',
+    social: 'соцсеть',
+  };
+
   function channelRowHtml(ch) {
     const st = statusOf(ch);
     const label = CH_LABEL[ch.kind] || ch.kind;
@@ -541,12 +555,39 @@
     const valHtml = ch.source_url
       ? '<a class="chan-val ' + cls + '"' + href + '>' + esc(val) + '</a>'
       : '<span class="chan-val ' + cls + '">' + esc(val) + '</span>';
+    const src = SOURCE_LABEL[ch.source_kind] || (ch.source_kind ? 'источник: ' + ch.source_kind : 'источник не указан');
+    // Если канал найден по номеру — показываем сам номер рядом с Telegram.
+    const via = ch.source_value
+      ? '<span class="chan-via">· по номеру ' + esc(fmtPhone(ch.source_value)) + '</span>'
+      : '';
+    const srcHtml = '<div class="chan-source">Откуда: <b>' + esc(src) + '</b>' + via + '</div>';
     return '<div class="chan-row">'
       + '<span class="chan-kind">' + esc(label) + '</span>'
       + valHtml
       + '<span class="chan-status ' + st.cls + '">' + esc(st.label) + '</span>'
       + '</div>'
+      + srcHtml
       + (ch.check_note ? '<div class="chan-note">' + esc(ch.check_note) + '</div>' : '');
+  }
+
+  function financeChart(fins) {
+    const rows = (fins || []).slice(-6);
+    const max = Math.max(1, ...rows.flatMap((f) => [Math.abs(f.revenue || 0), Math.abs(f.profit || 0)]));
+    const w = 320, h = 112, pad = 10;
+    let bars = '';
+    rows.forEach((f, i) => {
+      const slot = (w - 2 * pad) / rows.length;
+      const x = pad + i * slot;
+      const bw = Math.max(4, slot / 2 - 2);
+      const rh = Math.max(2, Math.abs(f.revenue || 0) / max * (h - 32));
+      const ph = Math.max(2, Math.abs(f.profit || 0) / max * (h - 32));
+      bars += '<rect class="fin-rev" x="' + x + '" y="' + (h - 22 - rh) + '" width="' + bw + '" height="' + rh + '" rx="2"/>'
+        + '<rect class="fin-profit" x="' + (x + bw + 2) + '" y="' + (h - 22 - ph) + '" width="' + bw + '" height="' + ph + '" rx="2"/>'
+        + '<text x="' + (x + bw) + '" y="' + (h - 5) + '" font-size="10" fill="var(--muted)">' + esc(f.year) + '</text>';
+    });
+    return '<div class="fin-chart"><svg viewBox="0 0 ' + w + ' ' + h + '">' + bars + '</svg>'
+      + '<div class="chan-note">Выручка и прибыль по годам; источник: '
+      + esc((fins[0] || {}).source || 'не указан') + '</div></div>';
   }
 
   function factRow(k, v) {
@@ -679,6 +720,14 @@
     // История приходит из observations: когда впервые увидели и когда видели
     // последний раз. Без неё непонятно, свежий ли контакт в карточке.
     const obs = d.observations || [];
+    const finances = d.finances || [];
+    const financeTab = '<details class="obs-details">'
+      + '<summary>Финансы и партнёр' + (finances.length ? ' (' + finances.length + ')' : '') + '</summary>'
+      + (finances.length ? financeChart(finances)
+        : '<div class="chan-note">Нет данных. Финансовый провайдер не подключён: выручка, прибыль '
+          + 'и динамика появятся после подключения DaData «Расширенный» или Контур.Фокус.</div>')
+      + '</details>';
+
     const history = obs.length
       ? '<details class="obs-details">'
         + '<summary>История наблюдений (' + esc(obs.length) + ')</summary>'
@@ -698,7 +747,7 @@
       + scoreHtml
       + '<button type="button" class="modal-close" aria-label="Закрыть">×</button></div>'
       + '<div class="modal-line"></div>'
-      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + history + '</div></div>'
+      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + history + financeTab + '</div></div>'
       + '<div class="modal-line"></div>'
       + '<div class="modal-actions">' + actions + '</div>';
   }

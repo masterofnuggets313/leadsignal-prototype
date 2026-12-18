@@ -86,6 +86,9 @@ class Channel:
     value: str
     source_kind: str
     source_url: str
+    # Чем найден: номер телефона, ФИО, адрес и т.п. Показывается в карточке
+    # рядом с каналом — человек должен видеть, откуда взялась информация.
+    source_value: str = ""
     is_valid: bool = False
     check_note: str = ""
     guessed: bool = False
@@ -101,6 +104,7 @@ class Channel:
             "value": self.value,
             "source_kind": self.source_kind,
             "source_url": self.source_url,
+            "source_value": self.source_value,
             "is_valid": self.is_valid,
             "check_note": self.check_note,
             "guessed": self.guessed,

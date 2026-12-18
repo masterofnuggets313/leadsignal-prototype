@@ -453,3 +453,11 @@ details.more[open] summary::before { content: "▾ "; }
 .obs-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
 .obs-row .fk { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .obs-row .fv { white-space: nowrap; }
+
+.chan-source { font-size: 11.5px; color: var(--muted); margin: 2px 0 3px; }
+.chan-source b { font-weight: 600; color: var(--ink2); }
+.chan-via { color: var(--ink2); }
+
+.fin-chart svg { width: 100%; max-width: 340px; height: auto; }
+.fin-rev { fill: var(--ink2); opacity: .8; }
+.fin-profit { fill: var(--muted); opacity: .8; }

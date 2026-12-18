@@ -311,6 +311,19 @@ CREATE TABLE IF NOT EXISTS sources (
     updated_at TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS company_finances (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    year       INTEGER NOT NULL,
+    revenue    REAL,
+    profit     REAL,
+    source     TEXT DEFAULT '',
+    url        TEXT DEFAULT '',
+    note       TEXT DEFAULT '',
+    created_at TEXT DEFAULT '',
+    UNIQUE(company_id, year, source)
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     email      TEXT DEFAULT '',
@@ -501,10 +514,12 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         "channels": [
             ("found_at", "TEXT DEFAULT ''"),
             ("last_checked_at", "TEXT DEFAULT ''"),
+            ("source_value", "TEXT DEFAULT ''"),
         ],
         "company_channels": [
             ("found_at", "TEXT DEFAULT ''"),
             ("last_checked_at", "TEXT DEFAULT ''"),
+            ("source_value", "TEXT DEFAULT ''"),
         ],
     }
     for table, columns in additions.items():
@@ -655,14 +670,15 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
         for channel in company_channels or []:
             conn.execute(
                 "INSERT INTO company_channels (company_id, kind, value, source_kind,"
-                " source_url, is_valid, strength, check_note, found_at, last_checked_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " source_url, source_value, is_valid, strength, check_note, found_at, last_checked_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     company_id,
                     channel.kind,
                     channel.value,
                     channel.source_kind,
                     channel.source_url,
+                    getattr(channel, "source_value", "") or "",
                     1 if channel.is_valid else 0,
                     channel.strength,
                     channel.check_note,
@@ -716,14 +732,15 @@ def add_person(company_id: int, person, resolution) -> int:
         for channel in person.channels:
             conn.execute(
                 "INSERT INTO channels (person_id, kind, value, source_kind, source_url,"
-                " is_valid, guessed, strength, check_note, found_at, last_checked_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " source_value, is_valid, guessed, strength, check_note, found_at, last_checked_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     person_id,
                     channel.kind,
                     channel.value,
                     channel.source_kind,
                     channel.source_url,
+                    getattr(channel, "source_value", "") or "",
                     1 if channel.is_valid else 0,
                     1 if channel.guessed else 0,
                     channel.strength,
@@ -1272,6 +1289,7 @@ def get_lead(company_id: int) -> dict | None:
     # История по компании, а не по этому снимку: когда впервые увидели
     # человека, когда — каждый канал, и живы ли они сейчас.
     data["observations"] = company_observations(company_id)
+    data["finances"] = list_finances(company_id)
     return data
 
 
@@ -2510,6 +2528,8 @@ SOURCE_DEFAULTS = (
     ("dadata_contacts", "contacts", "leadgen/dadata.py", "needs_key", "Личные контакты ЛПР (Подбор персоналии)", "", "платный"),
     ("dadata_email", "verify", "leadgen/verify.py", "needs_key", "Проверка почты DaData", "", "20 коп./адрес"),
     ("kontur", "registry", "leadgen/providers.py", "needs_key", "Контур.Фокус (провайдер юрлиц)", "", "платный"),
+    ("finance", "finance", "leadgen/finance.py", "needs_key", "Финансы: выручка/прибыль по годам", "", "нужен DaData Расширенный / Контур.Фокус"),
+    ("maigret", "social", "leadgen/maigret.py", "needs_key", "Одноклассники, Instagram, Threads и др. через Maigret", "только через немецкий сервер", "нужен доступ к серверу"),
 )
 
 
@@ -2856,4 +2876,25 @@ def list_audit(email: str = "", limit: int = 100) -> list[dict]:
             ).fetchall()
         else:
             rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_finance(company_id: int, year: int, revenue: float | None, profit: float | None,
+                source: str = "", url: str = "", note: str = "") -> None:
+    """Финансовый показатель компании по году (только из реального источника)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO company_finances (company_id, year, revenue, profit, source, url, note, created_at)"
+            " VALUES (?,?,?,?,?,?,?,datetime('now'))"
+            " ON CONFLICT(company_id, year, source) DO UPDATE SET"
+            " revenue=excluded.revenue, profit=excluded.profit, url=excluded.url, note=excluded.note",
+            (int(company_id), int(year), revenue, profit, source or "", url or "", note or ""),
+        )
+
+
+def list_finances(company_id: int) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM company_finances WHERE company_id = ? ORDER BY year", (int(company_id),)
+        ).fetchall()
     return [dict(row) for row in rows]

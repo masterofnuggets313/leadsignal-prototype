@@ -50,20 +50,51 @@ def _tokens(name: str) -> list[str]:
     return [w for w in words if w not in LEGAL_FORMS and len(w) >= 3]
 
 
-# Не статья: картинки, архивы, документы. Раньше здесь был белый список
-# путей (/news, /article...), и он отбрасывал реальные статьи Коммерсанта
-# (/doc/...), РБК (/business/...) и Forbes (/biznes/...). Теперь наоборот:
-# страница-публикация — это любой путь кроме главной и файлов.
+# Не статья: картинки, архивы. Раньше фильтр путей (/news, /article...)
+# отбрасывал реальные статьи Коммерсанта (/doc/), РБК (/business/),
+# Forbes (/biznes/); после его снятия поводом стали карточки каталогов
+# (/companies/...) и страницы «о компании». Проверяем и то, и другое.
 _FILE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".rar", ".exe", ".apk")
+_ARTICLE_PATHS = ("/news/", "/novosti/", "/article", "/press/", "/media/", "/stati/", "/blog/", "/doc/", "/business/", "/biznes/")
+_CATALOG_PATHS = (
+    "/companies/", "/company/", "/kompanii/", "/about", "/o-kompanii", "/o-kompaniji",
+    "/catalog", "/katalog", "/firm/", "/organizations", "/profil", "/contacts",
+    "/kontakty", "/products", "/tovary", "/uslugi", "/clients", "/portfolio",
+)
+_NEWS_INDEX_END = ("/news", "/novosti", "/press", "/articles", "/media")
 
 
 def is_news_url(url: str) -> bool:
     tail = (url.split("//", 1)[-1] if "//" in url else url).lower()
     path = tail.split("/", 1)[1] if "/" in tail else ""
     path = path.split("?", 1)[0].split("#", 1)[0].strip("/")
-    if not path:
+    if not path or path.endswith(_FILE_SUFFIXES):
         return False
-    return not path.endswith(_FILE_SUFFIXES)
+    # rubrika/news — список новостей, а не публикация.
+    if path.endswith(_NEWS_INDEX_END):
+        return False
+    # каталог компании без явного признака статьи — не новость.
+    if any(m in ("/" + path) for m in _CATALOG_PATHS) and not any(m in ("/" + path) for m in _ARTICLE_PATHS):
+        return False
+    return True
+
+
+# Слова, без которых заголовок карточки каталога не похож на событие.
+_NEWS_TITLE_WORDS = (
+    "банкрот", "интеграц", "партнер", "сотруднич", "контракт", "сделк", "приобрет",
+    "откры", "запуск", "внедр", "назнач", "переезд", "филиал", "расшир", "подписал",
+    "договор", "рост", "падени", "прибыл", "убыт", "входит", "топ ", "новост",
+    "представ", "объявил", "инвестиц", "выход", "прода",
+)
+
+
+def is_newsy(title: str, url: str) -> bool:
+    """Похожа ли выдача на публикацию о событии, а не на карточку сайта."""
+    low_url = (url or "").lower()
+    if any(m in low_url for m in _ARTICLE_PATHS):
+        return True
+    low_title = (title or "").lower()
+    return any(word in low_title for word in _NEWS_TITLE_WORDS)
 
 
 # Магазины и блоги — не новости о компании (например, обзор товара).
@@ -117,6 +148,8 @@ def _match_hit(hit: dict, tokens: list[str], domain: str, today: date | None,
     if not url or not title:
         return None
     if not is_news_source(url) or not is_news_url(url) or _is_own_site(url, domain):
+        return None
+    if not is_newsy(title, url):
         return None
     if _REGISTRY_RE.search(title) or "/tag/" in url or "/tags/" in url:
         return None

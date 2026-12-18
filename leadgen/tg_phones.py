@@ -213,6 +213,7 @@ def telegram_channel(number: str, info: dict):
         value=username or f"+{number}",
         source_kind="phone",
         source_url=f"https://t.me/{username}" if username else f"https://t.me/+{number}",
+        source_value=f"+{number}",
         is_valid=True,
         check_note=note,
         guessed=False,
