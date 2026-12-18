@@ -226,6 +226,53 @@ def _enrich_news(run_id: int, cfg: dict) -> int:
         return 0
 
 
+def _enrich_socials(run_id: int, cfg: dict) -> int:
+    """Соцсети через Maigret на немецком сервере (ОК, Instagram, Threads и др.).
+
+    Только если провайдер включён и доступен мост. Результат — гипотеза
+    (guessed=True): профиль найден, но принадлежность человеку не подтверждена.
+    """
+    mg_cfg = (cfg.get("maigret") or {})
+    if not mg_cfg.get("enabled"):
+        return 0
+    try:
+        from leadgen import maigret
+
+        available, why = maigret.available(cfg)
+        if not available:
+            log.info("Maigret пропущен: %s", why)
+            return 0
+        with connect() as conn:
+            people = conn.execute(
+                "SELECT p.id, p.full_name FROM people p JOIN companies c ON c.id = p.company_id"
+                " WHERE c.run_id = ? AND p.full_name != '' ORDER BY p.score DESC LIMIT ?",
+                (run_id, int(mg_cfg.get("max_people_per_run", 20))),
+            ).fetchall()
+        if not people:
+            return 0
+        progress(run_id, f"Соцсети (Maigret): проверяю {len(people)} человек…")
+        added = 0
+        for person in people:
+            found = maigret.search(person["full_name"], cfg)
+            for site, urls in (found or {}).items():
+                for url in (urls or [])[:2]:
+                    from store import add_person_channel
+
+                    add_person_channel(
+                        person["id"], kind=site, value=url, source_kind="maigret",
+                        source_url=url, source_value=person["full_name"],
+                        is_valid=0, guessed=1, strength=1,
+                        check_note="Maigret (немецкий сервер): открытый профиль, принадлежность не подтверждена",
+                    )
+                    added += 1
+        if added:
+            progress(run_id, f"Соцсети (Maigret): найдено профилей {added}")
+        return added
+    except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
+        log.warning("Maigret не сработал: %s", exc)
+        return 0
+
+
 def _enrich_activity(run_id: int, cfg: dict) -> int:
     """hh-маркер активности: короткая сводка «что происходит в компании».
 
@@ -1042,6 +1089,7 @@ def collect(
         _enrich_news(run_id, cfg)
         _enrich_activity(run_id, cfg)
         _enrich_whatsapp(run_id, cfg)
+        _enrich_socials(run_id, cfg)
         finish_run(run_id, "done", summary)
     except HhError as exc:
         finish_run(run_id, "error", f"hh: {exc}")

@@ -151,7 +151,8 @@ finance:
 # Maigret: соцсети (Одноклассники, Instagram, Threads и др.).
 # Зарубежные сети — только через немецкий сервер, из РФ недоступны.
 maigret:
-  enabled: false
-  remote_cmd: ""        # SSH-команда до сервера с Maigret
+  enabled: true
+  max_people_per_run: 20
+  remote_cmd: ""        # SSH-команда до сервера с Maigret (или MAIGRET_REMOTE_CMD)
   timeout: 120
   sites: [ok.ru, instagram.com, threads.net, vk.com, telegram.me, facebook.com, x.com, linkedin.com]

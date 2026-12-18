@@ -544,6 +544,7 @@
     egrul: 'ЕГРЮЛ / DaData',
     vk: 'VK',
     social: 'соцсеть',
+    maigret: 'Maigret через немецкий сервер (принадлежность не подтверждена)',
   };
 
   function channelRowHtml(ch) {

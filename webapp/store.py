@@ -2898,3 +2898,17 @@ def list_finances(company_id: int) -> list[dict]:
             "SELECT * FROM company_finances WHERE company_id = ? ORDER BY year", (int(company_id),)
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def add_person_channel(person_id: int, kind: str, value: str, source_kind: str = "",
+                       source_url: str = "", source_value: str = "", is_valid: int = 0,
+                       guessed: int = 0, strength: int = 1, check_note: str = "") -> None:
+    """Добавить найденный канал человеку (например, профиль из Maigret)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO channels (person_id, kind, value, source_kind, source_url,"
+            " source_value, is_valid, guessed, strength, check_note, found_at, last_checked_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))",
+            (int(person_id), kind, value, source_kind, source_url, source_value,
+             1 if is_valid else 0, 1 if guessed else 0, strength, check_note or ""),
+        )
