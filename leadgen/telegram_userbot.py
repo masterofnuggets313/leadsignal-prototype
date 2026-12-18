@@ -488,6 +488,8 @@ async def _resolve_phones_async(numbers: list[str]) -> dict[str, dict | None]:
     """
     from telethon.tl.functions.contacts import ResolvePhoneRequest
 
+    from telethon.errors import FloodWaitError, PhoneNotOccupiedError
+
     client = _client()
     await client.connect()
     try:
@@ -518,8 +520,22 @@ async def _resolve_phones_async(numbers: list[str]) -> dict[str, dict | None]:
                     ).strip(),
                     "kind": "user",
                 }
-            except Exception:  # noqa: BLE001 — «нет такого» это нормальный ответ
+            except PhoneNotOccupiedError:
+                # Единственный честный «аккаунта нет». Важно не путать с
+                # остальными ошибками: `PHONE_NOT_OCCUPIED` Telegram отдаёт и
+                # когда аккаунт есть, но владелец закрыл поиск по номеру —
+                # различить эти два случая снаружи невозможно.
                 out[number] = None
+            except FloodWaitError as exc:
+                # Не «нет аккаунта», а «аккаунт устал». Записать такой номер
+                # как пустой значило бы похоронить человека на 30 дней кэша.
+                tg_throttle.note_flood(exc.seconds)
+                log.warning("проверка номеров: пауза %s с", exc.seconds)
+                break
+            except Exception as exc:  # noqa: BLE001 — сеть, а не ответ Telegram
+                # Прочие сбои тоже не ответ. Номер не попадает в результат,
+                # значит не попадёт и в кэш — спросим в следующий раз.
+                log.warning("проверка номера %s не удалась: %s", number, exc)
         return out
     finally:
         await client.disconnect()

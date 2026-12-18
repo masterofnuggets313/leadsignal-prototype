@@ -212,6 +212,46 @@ def suggest(query: str, city: str = "", count: int = 5) -> list[Party]:
     return [_to_party(item, confirmed=False) for item in response.json().get("suggestions") or []]
 
 
+def check_email(email: str, timeout: int = 15) -> tuple[int, str] | None:
+    """Проверка адреса через DaData. None — проверить нечем.
+
+    Возвращает (уровень, пояснение) в той же шкале, что и `verify.check_email`:
+    2 — адрес признан существующим, 1 — сомнителен, 0 — отвергнут.
+
+    Важно про бесплатный тариф: метод `clean/email` отвечает `qc: 0` даже на
+    явно несуществующий домен, то есть не проверяет ничего. Ноль здесь —
+    это «не проверяли», а не «адреса нет», и подменять одно другим нельзя:
+    иначе все адреса разом стали бы плохими.
+    """
+    if not available() or not (email or "").strip():
+        return None
+    try:
+        response = requests.post(
+            "https://cleaner.dadata.ru/api/v1/clean/email",
+            headers=_headers(),
+            json=[email.strip()],
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        log.warning("dadata check_email %s: %s", email, exc)
+        return None
+    if response.status_code != 200:
+        log.warning("dadata check_email: HTTP %s", response.status_code)
+        return None
+    try:
+        item = (response.json() or [{}])[0]
+    except (ValueError, IndexError):
+        return None
+
+    qc = item.get("qc")
+    if qc == 2:
+        return 2, "DaData: адрес подтверждён"
+    if qc == 1:
+        return 1, "DaData: адрес сомнителен"
+    # qc == 0 или поля нет — тариф не проверяет, отдаём «не знаю».
+    return None
+
+
 def extract_inn(text: str) -> str:
     """Достаёт ИНН из текста страницы реквизитов или подвала сайта."""
     if not text:

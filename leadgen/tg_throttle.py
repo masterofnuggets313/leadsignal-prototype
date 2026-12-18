@@ -32,11 +32,37 @@ BASE = Path(__file__).resolve().parent.parent
 STATE_PATH = Path(os.environ.get("TELEGRAM_THROTTLE_STATE") or (BASE / "tg_throttle.json"))
 
 # Консервативно. Один аккаунт, живые люди тоже пользуются — оставляем запас.
+#
+# `resolve_phone` — 20 в сутки с паузой 5 секунд. Официально Telegram просит
+# не чаще одного вызова в 3 секунды, но это технический минимум, а не
+# безопасный темп: у продавцов таких чекеров суточный потолок на аккаунт
+# 15-20, и при его превышении Telegram начинает отвечать «номера нет» на
+# живые номера. То есть цена спешки — не ошибка, а тихая потеря контактов.
+# Значение переопределяется из config.yaml (раздел `telegram`).
 LIMITS = {
     "search": {"per_day": 100, "min_gap": 4.0},
-    "resolve_phone": {"per_day": 150, "min_gap": 2.0},
+    "resolve_phone": {"per_day": 20, "min_gap": 5.0},
     "resolve_handle": {"per_day": 200, "min_gap": 1.5},
 }
+
+
+def configure(limits: dict | None) -> None:
+    """Переопределить лимиты из конфига. Неизвестные ключи игнорируются.
+
+    Нужно, чтобы «не бомбить аккаунт» было настройкой, а не правкой модуля.
+    Вызывается один раз при сборке пайплайна; тесты, которые меняют LIMITS
+    напрямую, это не ломает.
+    """
+    if not limits:
+        return
+    for kind, values in limits.items():
+        if kind not in LIMITS or not isinstance(values, dict):
+            continue
+        merged = dict(LIMITS[kind])
+        for key in ("per_day", "min_gap"):
+            if key in values:
+                merged[key] = type(LIMITS[kind][key])(values[key])
+        LIMITS[kind] = merged
 
 
 def _today() -> str:

@@ -20,8 +20,9 @@ def person(channels, role_class="decision_maker") -> dict:
     return {"full_name": "Иван Петров", "role_class": role_class, "channels": channels}
 
 
-def channel(kind="telegram", status="verified", guessed=False, strength=2) -> dict:
-    return {"kind": kind, "value": "@x", "status": status,
+def channel(kind="telegram", status="verified", guessed=False, strength=2,
+            value="@x") -> dict:
+    return {"kind": kind, "value": value, "status": status,
             "guessed": guessed, "strength": strength}
 
 
@@ -34,11 +35,12 @@ def main() -> int:
     checks.append(("подпись человеческая", hot["tier_label"] == "Горячий"))
     checks.append(("приоритет высокий", hot["priority"] >= 40))
 
-    print("\n[телефон рядом с ФИО — тоже личный канал]")
+    print("\n[мобильный рядом с ФИО — личный канал]")
     phone = tier.classify(
-        [person([channel(kind="phone", status="probable", strength=2)])], []
+        [person([channel(kind="phone", status="probable", strength=2,
+                         value="79037708749")])], []
     )
-    checks.append(("прямой номер делает горячим", phone["tier"] == "hot"))
+    checks.append(("мобильный делает горячим", phone["tier"] == "hot"))
     checks.append(("причина названа",
                    any("личных каналов" in r for r in phone["priority_reasons"])))
 

@@ -184,8 +184,8 @@ def main() -> int:
     check("слияние: каналы человека заполнены", len(empty.channels) == 2)
     check("слияние: причина названа", any("извещения" in r for r in empty.reasons))
     check("слияние: должность не выдумана", empty.person.role == "ответственное лицо по закупке")
-    check("слияние: телефон виден как личный",
-          empty.person_phone is not None and empty.phone_owner == "личный")
+    check("слияние: городской телефон заказчика подписан рабочим",
+          empty.person_phone is not None and empty.phone_owner == "рабочий")
 
     same = _resolution(Person(full_name="Гобозова Дзерасса Джемаловна", role="директор"))
     tenders.attach(same, n44)

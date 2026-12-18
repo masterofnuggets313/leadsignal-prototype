@@ -12,7 +12,7 @@ from .models import Channel, Company, Evidence, Person, Resolution
 from .normalize import infer_email_pattern
 from .resolve import build_resolution, merge_people
 from .sources import EgrulSource, WebsiteSource, domain_for, email_candidates, fetch
-from . import companium, providers, social
+from . import companium, providers, social, tg_phones, tg_throttle
 from .telegram import check_handle
 from .verify import SOCIAL_KINDS, check_email, check_social, verify_person_channels
 
@@ -76,6 +76,8 @@ class Pipeline:
         self.telegram_note = ""
         # Почему не искали во ВКонтакте: нет ключа доступа или ошибка API.
         self.vk_note = ""
+        # Найден ли сайт поиском (у компании из реестра ФНС его нет в карточке).
+        self.site_note = ""
 
         # Адрес userbot'а на машине, где виден Telegram. hh.ru с зарубежного
         # IP отдаёт 451, Telegram с российского недоступен — поэтому половины
@@ -83,6 +85,25 @@ class Pipeline:
         remote = (cfg.get("sources") or {}).get("userbot_remote") or ""
         if remote and not os.environ.get("TELEGRAM_REMOTE_CMD"):
             os.environ["TELEGRAM_REMOTE_CMD"] = str(remote)
+
+        # Темп обращений к Telegram — из конфига, а не из модуля. Аккаунт один
+        # и запасного нет, поэтому «не бомбить» должно быть настройкой.
+        tg_throttle.configure((cfg.get("telegram") or {}).get("limits"))
+
+    def _find_site(self, company: Company) -> None:
+        """Найти сайт компании поиском: ИНН + название, порог сходства 0.51."""
+        try:
+            from . import sitesearch  # noqa: PLC0415 — цикл импортов
+
+            found = sitesearch.find_site(company.name, company.inn or "")
+        except Exception as exc:  # noqa: BLE001 — поиск не должен ронять прогон
+            log.warning("поиск сайта для %s не сработал: %s", company.name[:40], exc)
+            return
+        if not found:
+            return
+        company.site = found["site"]
+        self.site_note = f"сайт найден поиском, сходство {found['score']:.0%}"
+        log.info("%s: сайт найден — %s (%s)", company.name[:40], found["site"], found["score"])
 
     def process(self, company: Company) -> Resolution:
         people = []
@@ -95,10 +116,15 @@ class Pipeline:
         self.telegram_note = ""
         self.vk_note = ""
         self.companium_note = ""
+        self.site_note = ""
 
         # Сайт идёт первым: из подвала страницы берётся ИНН, а без него
         # ЕГРЮЛ ищет по названию и находит не то юрлицо.
         if self.cfg["sources"].get("website", True):
+            # У компании из реестра ФНС сайта в карточке нет — пробуем найти
+            # его поиском и проверяем сходство, прежде чем обходить.
+            if not (company.site or "").strip() and self.cfg["sources"].get("site_search", True):
+                self._find_site(company)
             people.extend(
                 self.website.crawl(
                     company,
@@ -143,7 +169,11 @@ class Pipeline:
 
         want_smtp = self.cfg["verify"].get("email_smtp", False)
         for person in people:
-            verify_person_channels(person, want_smtp=want_smtp)
+            verify_person_channels(
+                person,
+                want_smtp=want_smtp,
+                use_dadata=bool((self.cfg.get("verify") or {}).get("email_dadata")),
+            )
 
         # После верификации: логин проверен на существование, но не на «чей он».
         # Читаем профиль и снимаем балл, если человек в нём не назван.
@@ -151,6 +181,13 @@ class Pipeline:
 
         resolution = build_resolution(company, people, self.cfg)
         resolution.company_channels = self._company_channels(company)
+        # Профиль Telegram, найденный по номеру телефона, — это конкретный
+        # человек, а не компания. Если имя из профиля совпало с ФИО одного из
+        # людей карточки, переносим канал к нему: продавцу важно видеть, что
+        # это личный контакт ЛПР, а не «ещё одна группа компании».
+        resolution.company_channels = self._attach_phone_telegram(
+            resolution.company_channels, people
+        )
         # Номер, который уже стоит у человека, не дублируется на компанию.
         # Один и тот же телефон с двумя источниками выглядит в карточке как
         # два разных контакта, хотя позвонить можно по одному.
@@ -186,6 +223,48 @@ class Pipeline:
         if self.vk_note:
             resolution.reasons.append(self.vk_note)
         return resolution
+
+    @staticmethod
+    def _attach_phone_telegram(channels, people):
+        """Перенести Telegram-профиль, найденный по номеру, к человеку.
+
+        `check_note` у такого канала — «телефон, аккаунт Telegram: Ирина».
+        Сверяем слова из профиля с ФИО людей карточки: если совпали хотя бы
+        имя и фамилия, канал личный. Не совпало — остаётся у компании, потому
+        что номер мог быть рабочим, а профиль — чьим угодно.
+        """
+        if not people:
+            return channels
+        remaining = []
+        for channel in channels:
+            if not (channel.kind == "telegram" and channel.source_kind == "phone"):
+                remaining.append(channel)
+                continue
+            note = channel.check_note or ""
+            title = ""
+            if "аккаунт Telegram:" in note:
+                title = note.split("аккаунт Telegram:", 1)[1].strip()
+            elif "аккаунт есть (" in note:
+                title = note.split("аккаунт есть (", 1)[1].split(")", 1)[0].strip()
+            words = [w.lower().strip(".,") for w in title.split() if len(w) >= 2]
+            owner = None
+            if len(words) >= 2:
+                for person in people:
+                    own = {w.lower().strip(".,") for w in (person.full_name or "").split()}
+                    if all(w in own for w in words[:2]):
+                        owner = person
+                        break
+            if owner is None:
+                remaining.append(channel)
+                continue
+            # Это тот же канал, что уже мог прийти из поиска по ФИО: не плодим
+            # дубль по значению.
+            if any(c.kind == "telegram" and c.value == channel.value for c in owner.channels):
+                continue
+            channel.check_note = note + "; профиль совпал с ФИО ЛПР"
+            channel.strength = max(channel.strength, 3)
+            owner.channels.append(channel)
+        return remaining
 
     @staticmethod
     def _userbot_ready(module) -> tuple[bool, str]:
@@ -757,7 +836,11 @@ class Pipeline:
             key=lambda item: (not item["generic"], len(item["value"])),
         )
         for item in mailboxes[:2]:
-            level, note = check_email(item["value"], want_smtp=False)
+            level, note = check_email(
+                item["value"],
+                want_smtp=False,
+                use_dadata=bool((self.cfg.get("verify") or {}).get("email_dadata")),
+            )
             prefix = "общий адрес; " if item["generic"] else ""
             channels.append(
                 Channel(
@@ -845,35 +928,21 @@ class Pipeline:
                 log.info("проверка номеров пропущена: %s", why)
             else:
                 try:
-                    resolved_phones = telegram_userbot.resolve_phones(
-                        [num for num, _ in phone_items]
+                    # Через кэш: номер, проверенный вчера, второй раз не
+                    # спрашиваем. Один аккаунт — значит каждый повторный
+                    # запрос тратит ресурс, которого нет в запасе.
+                    resolved_phones = tg_phones.resolve(
+                        [num for num, _ in phone_items],
+                        resolver=telegram_userbot.resolve_phones,
                     )
                 except Exception as exc:  # noqa: BLE001 — каналы важнее телефонов
                     log.warning("проверка номеров не удалась: %s", exc)
             for number, info in resolved_phones.items():
                 if not info:
                     continue
-                username = info.get("username") or ""
-                person_title = info.get("title") or "без имени"
-                channels.append(
-                    Channel(
-                        kind="telegram",
-                        value=username or f"+{number}",
-                        source_kind="phone",
-                        source_url=(
-                            f"https://t.me/{username}" if username else f"https://t.me/+{number}"
-                        ),
-                        is_valid=True,
-                        check_note=(
-                            f"телефон с сайта, аккаунт Telegram: {person_title}"
-                            if username
-                            else f"телефон с сайта, аккаунт есть ({person_title}), "
-                            "username нет — писать по номеру"
-                        ),
-                        guessed=False,
-                        strength=2,
-                    )
-                )
+                # Тот же конструктор, что и в закупках: один контакт не должен
+                # выглядеть по-разному в зависимости от источника.
+                channels.append(tg_phones.telegram_channel(number, info))
 
         # Телефон и почта из карточки компании по ИНН. Реестр ФНС и ЕГРЮЛ
         # телефона не публикуют вовсе, поэтому без этого шага карточка

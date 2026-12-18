@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -19,13 +20,21 @@ sys.path.insert(0, str(ROOT))
 
 import csv
 import io
-from urllib.parse import quote
+import time
+from urllib.parse import parse_qs, quote
 
-from fastapi import FastAPI, HTTPException  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi.responses import (  # noqa: E402
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+import auth  # noqa: E402
 import store  # noqa: E402
 import runner  # noqa: E402
 from leadgen import icp as icp_mod  # noqa: E402
@@ -84,14 +93,183 @@ class RunRequest(BaseModel):
     # они отбирают заказчиков по адресу из извещения.
     region: str = Field(default="", max_length=120)
     city: str = Field(default="", max_length=120)
+    # Файл из /api/list/upload: своя база клиента вместо data/companies.csv.
+    list_file: str = Field(default="", max_length=200)
+
+
+UPLOAD_DIR = ROOT / "data" / "uploads"
+UPLOAD_MAX_BYTES = 2 * 1024 * 1024
+
+
+@app.post("/api/list/upload")
+async def upload_list(file: UploadFile = File(...)) -> dict:
+    """Принять CSV клиента: name, site, inn, city, segment, roles.
+
+    Обязательна только name — остальное подтянется обходом сайта и ЕГРЮЛ.
+    Файл кладётся в data/uploads и живёт рядом с остальными данными: так его
+    видит прогон, и так он переживает перезапуск сервиса.
+    """
+    raw = await file.read(UPLOAD_MAX_BYTES + 1)
+    if len(raw) > UPLOAD_MAX_BYTES:
+        raise HTTPException(413, "файл больше 2 МБ — разделите список на части")
+    text = None
+    for enc in ("utf-8-sig", "cp1251"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        raise HTTPException(400, "файл не читается как UTF-8 или Windows-1251")
+
+    reader = csv.DictReader(io.StringIO(text))
+    fields = [(f or "").strip().lower() for f in (reader.fieldnames or [])]
+    if "name" not in fields:
+        raise HTTPException(400, "в CSV нет колонки name — по ней отбираются компании")
+    rows = [row for row in reader if (row.get("name") or "").strip()]
+    if not rows:
+        raise HTTPException(400, "в файле нет ни одной строки с названием компании")
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    stem = "".join(ch for ch in Path(file.filename or "list").stem if ch.isalnum() or ch in "-_")[:40] or "list"
+    target = UPLOAD_DIR / f"{stem}-{int(time.time())}.csv"
+    target.write_text(text, encoding="utf-8-sig")
+    return {"file": target.name, "rows": len(rows), "columns": fields}
 
 
 @app.on_event("startup")
 def _startup() -> None:
     store.init_db()
+    auth.init()
     # Прогон, переживший падение процесса, навсегда остается в running, и
     # интерфейс опрашивает его бесконечно. В свежем процессе идти нечему.
     store.recover_interrupted_runs()
+
+
+# Что открыто без входа. Список короткий и явный: всё остальное, включая
+# каждый маршрут /api, требует куку. Забыть закрыть новый маршрут нельзя —
+# он закрыт по умолчанию, открывать приходится руками.
+OPEN_PATHS = ("/login", "/api/health", "/favicon.ico")
+
+
+@app.middleware("http")
+async def _require_login(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/static") or path in OPEN_PATHS:
+        return await call_next(request)
+
+    email = auth.read_token(request.cookies.get(auth.COOKIE_NAME, ""))
+    if not email:
+        # API отвечает кодом, а не страницей: fetch получит понятный 401,
+        # а не HTML логина, который он попытается разобрать как JSON.
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "нужен вход"}, status_code=401)
+        return RedirectResponse("/login", status_code=303)
+
+    request.state.email = email
+    response = await call_next(request)
+    # Продукт не должен находиться поиском: домен общий с рабочим сайтом,
+    # и попадание в индекс Яндекса означало бы публичную ссылку на базу.
+    response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    return response
+
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Вход — LeadSignal</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center;
+         background:#14161a; color:#e8eaed;
+         font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; }
+  form { width:min(360px,92vw); background:#1b1e24; border:1px solid #2a2f38;
+         border-radius:14px; padding:28px; }
+  h1 { margin:0 0 4px; font-size:18px; font-weight:500; }
+  p.sub { margin:0 0 22px; color:#8b93a1; font-size:13px; }
+  label { display:block; margin:0 0 6px; font-size:12px; color:#8b93a1; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; margin-bottom:16px;
+          background:#12151a; border:1px solid #2f3641; border-radius:8px;
+          color:#e8eaed; font-size:14px; }
+  input:focus { outline:none; border-color:#4a5568; }
+  button { width:100%; padding:11px; border:0; border-radius:8px; cursor:pointer;
+           background:#3b6ef0; color:#fff; font-size:14px; font-weight:500; }
+  button:hover { background:#4a7bf5; }
+  .err { background:#3a1d21; border:1px solid #6b2b33; color:#f2a6ae;
+         padding:9px 12px; border-radius:8px; font-size:13px; margin-bottom:16px; }
+</style></head><body>
+<form method="post" action="/login">
+  <h1>LeadSignal</h1>
+  <p class="sub">Доступ по приглашению</p>
+  {error}
+  <label for="email">Почта</label>
+  <input id="email" name="email" type="email" autocomplete="username" required
+         value="{email}" autofocus>
+  <label for="password">Пароль</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">Войти</button>
+</form></body></html>"""
+
+
+def _login_page(error: str = "", email: str = "", status: int = 200) -> HTMLResponse:
+    block = f'<div class="err">{error}</div>' if error else ""
+    safe_email = (email or "").replace('"', "&quot;").replace("<", "&lt;")
+    return HTMLResponse(
+        LOGIN_PAGE.replace("{error}", block).replace("{email}", safe_email),
+        status_code=status,
+    )
+
+
+@app.get("/login")
+def login_form() -> HTMLResponse:
+    return _login_page()
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    """Вход по форме. Тело разбирается вручную: python-multipart ради двух
+    полей тянуть не хочется, а `application/x-www-form-urlencoded` — это
+    обычная строка, которую стандартная библиотека разбирает без зависимостей.
+    """
+    raw = (await request.body()).decode("utf-8", "replace")
+    form = parse_qs(raw)
+    email = (form.get("email") or [""])[0]
+    password = (form.get("password") or [""])[0]
+
+    allowed, wait = auth.login_allowed(email)
+    if not allowed:
+        return _login_page(
+            f"Слишком много попыток. Попробуйте через {wait // 60 + 1} мин.",
+            email,
+            status=429,
+        )
+
+    if not auth.check_credentials(email, password):
+        auth.note_fail(email)
+        return _login_page("Неверная почта или пароль", email, status=401)
+
+    auth.clear_fails(email)
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        auth.make_token(email),
+        max_age=auth.SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        # Secure включается только на https: иначе локальный запуск по
+        # http перестанет пускать, а браузер молча выбросит куку.
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+    return response
+
+
+@app.get("/logout")
+def logout() -> RedirectResponse:
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return response
 
 
 @app.get("/")
@@ -139,23 +317,33 @@ def leads(run_id: int) -> list[dict]:
 def geo() -> dict:
     """Регионы и города для формы поиска.
 
-    Список строится по собранным извещениям, а не по справочнику субъектов:
-    предлагать регион, которого в базе нет, значит обещать пустую выдачу.
+    Города — из справочника data/cities.json (85 субъектов, ~1100 городов).
+    Раньше список строился только по извещениям ЕИС: на регион выходило 1–3
+    города, и выбрать в форме было нечего. Извещения подмешиваем сверху —
+    если в них есть город, которого нет в справочнике.
     """
+    cities: dict[str, set[str]] = {}
+    ref = ROOT / "data" / "cities.json"
+    if ref.exists():
+        try:
+            for region, names in json.loads(ref.read_text(encoding="utf-8")).items():
+                cities[region] = set(names)
+        except (ValueError, OSError):
+            cities = {}
+
     cfg = load_config()
     target = Path((cfg.get("sources") or {}).get("tenders_file") or "data/tenders.json")
     if not target.is_absolute():
         target = ROOT / target
-    regions: set[str] = set()
-    cities: dict[str, set[str]] = {}
     for notice in tenders_mod.load(target):
         if not notice.region:
             continue
-        regions.add(notice.region)
+        bucket = cities.setdefault(notice.region, set())
         if notice.city:
-            cities.setdefault(notice.region, set()).add(notice.city)
+            bucket.add(notice.city)
+
     return {
-        "regions": sorted(regions),
+        "regions": sorted(cities.keys()),
         "cities": {region: sorted(names) for region, names in sorted(cities.items())},
     }
 
@@ -221,12 +409,23 @@ def start_run(payload: RunRequest) -> dict:
             source=payload.source,
             region=payload.region,
             city=payload.city,
+            list_file=_resolve_upload(payload.list_file),
         )
     except runner.RunBusy as exc:
         # 409, а не 500: это не сбой, а занятость. Клиент должен увидеть
         # причину, а не «внутренняя ошибка сервера».
         raise HTTPException(409, str(exc)) from exc
     return {"run_id": run_id}
+
+
+def _resolve_upload(name: str) -> str:
+    """Путь к загруженному списку. Только внутри data/uploads, без ../."""
+    if not name:
+        return ""
+    candidate = (UPLOAD_DIR / Path(name).name).resolve()
+    if not candidate.exists() or candidate.parent != UPLOAD_DIR.resolve():
+        raise HTTPException(404, "загруженный список не найден — загрузите файл заново")
+    return str(candidate)
 
 
 @app.get("/api/leads/{company_id}")
@@ -314,6 +513,12 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: 
                 "with_personal_phone": sum(
                     1 for r in rows if r.get("phone_owner") == "личный"
                 ),
+                # Рабочий номер отдела — отдельная цифра. Смешивать его с
+                # личным значит снова обещать «звонок человеку», когда на том
+                # конце приёмная.
+                "with_work_phone": sum(
+                    1 for r in rows if r.get("phone_owner") == "рабочий"
+                ),
                 "with_company_phone": sum(
                     1 for r in rows if r.get("phone_owner") == "компании"
                 ),
@@ -338,6 +543,64 @@ def export_base(query: str = "", limit: int = 500, format: str = "csv", run_id: 
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": _attachment_name(query)},
     )
+
+
+class ExportSelected(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+
+
+@app.post("/api/export/selected")
+def export_selected(payload: ExportSelected) -> Response:
+    """Выгрузка ровно тех строк, что на экране.
+
+    Клиент присылает id после всех фильтров, а не набор условий. Повторять
+    фильтрацию на сервере значило бы завести вторую копию правил, и однажды
+    файл разошёлся бы с таблицей — ровно та болезнь, от которой избавлялись
+    в фильтре «ниша + город».
+    """
+    ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
+    rows = store.export_rows(ids=ids, limit=max(len(ids), 1)) if ids else []
+
+    buffer = io.StringIO()
+    buffer.write("\ufeff")
+    writer = csv.writer(buffer, delimiter=";")
+    writer.writerow([title for _, title in store.EXPORT_COLUMNS])
+    for row in rows:
+        writer.writerow([row.get(key, "") for key, _ in store.EXPORT_COLUMNS])
+
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": _attachment_name("экран")},
+    )
+
+
+class SavedViewRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    filters: dict = Field(default_factory=dict)
+
+
+@app.get("/api/views")
+def list_views(request: Request) -> dict:
+    """Сохранённые выборки текущего пользователя."""
+    return {"items": store.list_views(getattr(request.state, "email", ""))}
+
+
+@app.post("/api/views")
+def create_view(payload: SavedViewRequest, request: Request) -> dict:
+    try:
+        view_id = store.save_view(
+            getattr(request.state, "email", ""), payload.name, payload.filters
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "id": view_id}
+
+
+@app.delete("/api/views/{view_id}")
+def delete_view(view_id: int, request: Request) -> dict:
+    ok = store.delete_view(getattr(request.state, "email", ""), view_id)
+    return {"ok": ok}
 
 
 @app.post("/api/verdicts")

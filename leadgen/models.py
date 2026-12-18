@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
+from . import phones
+
 # email | telegram | github | vk | habr | linkedin | tenchat | x | ok | dzen
 # Строкой, а не Literal: список сетей расширяется, и это не должно ломать типы.
 ChannelKind = str
@@ -16,6 +18,7 @@ CHANNEL_ORDER = {
     "phone": 1,
     "email": 2,
     "whatsapp": 3,
+    "max": 4,
     "github": 4,
     "vk": 5,
     "habr": 6,
@@ -31,6 +34,7 @@ CHANNEL_LABELS = {
     "phone": "Телефон",
     "email": "Email",
     "whatsapp": "WhatsApp",
+    "max": "MAX",
     "github": "GitHub",
     "vk": "ВКонтакте",
     "habr": "Хабр",
@@ -179,12 +183,18 @@ class Resolution:
 
     @property
     def phone_owner(self) -> str:
-        """Чей номер. Пустая строка означает, что телефона нет вообще."""
-        if self.person_phone:
-            return "личный"
-        if self.company_phone:
-            return "компании"
-        return ""
+        """Чей номер. Пустая строка означает, что телефона нет вообще.
+
+        Правило живёт в `phones.owner`, а не здесь: городской номер рядом с ФИО
+        это рабочий номер отдела, а не личный канал человека. Раньше здесь
+        возвращалось «личный» на любой номер человека, и в выгрузку уходило
+        «личный» у приёмной.
+        """
+        channel = self.best_phone
+        if channel is None:
+            return ""
+        level = "person" if channel is self.person_phone else "company"
+        return phones.owner(channel.value, level)
 
     @property
     def phone_ready(self) -> bool:

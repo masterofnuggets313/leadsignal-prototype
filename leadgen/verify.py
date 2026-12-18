@@ -47,9 +47,18 @@ def _mx_hosts(domain: str, timeout: int) -> tuple[list[tuple[int, str]], str]:
     return result
 
 
-def check_email(email: str, want_smtp: bool = False, timeout: int = 6) -> tuple[int, str]:
+def check_email(email: str, want_smtp: bool = False, timeout: int = 6,
+                use_dadata: bool = False) -> tuple[int, str]:
     if not _EMAIL_RE.match(email or ""):
         return 0, "некорректный синтаксис"
+    # Платная проверка DaData идёт первой: она отвечает про ящик, а не про
+    # домен. Если тариф её не умеет (`None`), честно откатываемся на MX.
+    if use_dadata:
+        from . import dadata
+
+        verdict = dadata.check_email(email, timeout=max(timeout, 10))
+        if verdict is not None:
+            return verdict
     domain = email.split("@", 1)[1].lower()
 
     hosts, error = _mx_hosts(domain, timeout)
@@ -103,7 +112,8 @@ def check_social(network: str, handle: str, timeout: int = 10) -> tuple[int, str
     return social.check(network, handle, timeout=timeout)
 
 
-def verify_person_channels(person, want_smtp: bool = False, delay: float = 0.4) -> None:
+def verify_person_channels(person, want_smtp: bool = False, delay: float = 0.4,
+                           use_dadata: bool = False) -> None:
     """Проставляет is_valid/strength/check_note всем каналам человека."""
     import time
 
@@ -138,7 +148,11 @@ def verify_person_channels(person, want_smtp: bool = False, delay: float = 0.4) 
             continue
         if channel.kind == "email":
             # Паттерн проверяем только по MX: SMTP-хендшейк на догадке бессмысленен.
-            level, note = check_email(channel.value, want_smtp=want_smtp and not channel.guessed)
+            level, note = check_email(
+                channel.value,
+                want_smtp=want_smtp and not channel.guessed,
+                use_dadata=use_dadata,
+            )
         elif channel.kind == "telegram":
             level, note = check_telegram(channel.value)
         elif channel.kind in SOCIAL_KINDS:

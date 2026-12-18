@@ -30,6 +30,7 @@ class ListSignal:
     trigger_share: float | None = None
     strength: str = "list"
     employer_id: str = ""
+    published_at: str = ""
     sample_vacancy_url: str = ""
     site: str = ""
     inn: str = ""

@@ -62,6 +62,10 @@ class HiringSignal:
     employer_url: str = ""
     sample_vacancy_url: str = ""
     total_open: int | None = None
+    # Дата публикации самой свежей триггерной вакансии (ISO, YYYY-MM-DD).
+    # hh отдаёт `publicationTime`; раньше поле выбрасывалось, и у повода
+    # «вакансия» не было даты — в модели ТЗ она обязательна.
+    published_at: str = ""
 
     @property
     def trigger_share(self) -> float | None:
@@ -276,6 +280,15 @@ def _company_of(item: dict) -> dict:
     return item.get("company") or {}
 
 
+def _publication_date(item: dict) -> str:
+    """Дата публикации вакансии из выдачи hh: '2026-12-16T12:50:16.997+03:00'."""
+    raw = item.get("publicationTime")
+    if isinstance(raw, dict):
+        raw = raw.get("$") or ""
+    text = str(raw or "")
+    return text[:10] if len(text) >= 10 and text[4] == "-" else ""
+
+
 def aggregate_by_company(items: list[dict]) -> list[HiringSignal]:
     """Схлопывает вакансии в компании: кто нанимает и насколько интенсивно."""
     buckets: dict[str, HiringSignal] = {}
@@ -301,10 +314,14 @@ def aggregate_by_company(items: list[dict]) -> list[HiringSignal]:
                 roles=[(item.get("name") or "").strip()][:1],
                 employer_url=f"https://hh.ru/employer/{employer_id}",
                 sample_vacancy_url=vacancy_url,
+                published_at=_publication_date(item),
             )
             continue
 
         signal.vacancies += 1
+        published = _publication_date(item)
+        if published and published > (signal.published_at or ""):
+            signal.published_at = published
         role = (item.get("name") or "").strip()
         if role and role not in signal.roles and len(signal.roles) < 5:
             signal.roles.append(role)

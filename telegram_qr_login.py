@@ -30,8 +30,16 @@ STATUS = BASE / "qr_status.txt"
 def render(url: str) -> None:
     import qrcode
 
-    # border=4 — обязательное «тихое поле»: без него сканеры на телефоне
-    # отказываются читать код, упираясь в край картинки.
+    # ASCII прямо в терминал: по ssh картинку не открыть, а scp-ить файл ради
+    # одного сканирования — лишний шаг. Печатаем до сохранения файла, чтобы код
+    # появился сразу.
+    ascii_qr = qrcode.QRCode(border=1, box_size=1)
+    ascii_qr.add_data(url)
+    ascii_qr.make(fit=True)
+    ascii_qr.print_ascii(invert=True)
+
+    # Файл остаётся запасным вариантом: если терминал мелкий и код «плывёт»,
+    # картинку можно забрать по scp и открыть на телефоне.
     qr = qrcode.QRCode(border=4, box_size=10)
     qr.add_data(url)
     qr.make(fit=True)
@@ -43,7 +51,7 @@ def status(text: str) -> None:
     print(text, flush=True)
 
 
-async def run(password: str | None, seconds: int) -> int:
+async def run(password: str | None, seconds: int, session: str | None = None) -> int:
     from telethon import TelegramClient
     from telethon.errors import SessionPasswordNeededError
 
@@ -52,18 +60,22 @@ async def run(password: str | None, seconds: int) -> int:
         status("нет api_id/api_hash")
         return 1
 
-    client = TelegramClient(creds["session"], creds["api_id"], creds["api_hash"])
+    # Файл сессии можно задать отдельно: `api_id` принадлежит приложению, а не
+    # аккаунту, поэтому второй аккаунт входит тем же ключом, но в свой файл.
+    # Без этого скрипт видел готовую сессию первого аккаунта и выходил.
+    target = session or creds["session"]
+    client = TelegramClient(target, creds["api_id"], creds["api_hash"])
     await client.connect()
 
     if await client.is_user_authorized():
         me = await client.get_me()
-        status(f"уже авторизован: @{me.username or me.id}")
+        status(f"уже авторизован: @{me.username or me.id} (сессия {target})")
         await client.disconnect()
         return 0
 
     qr = await client.qr_login()
     render(qr.url)
-    status("ждёт сканирования")
+    status(f"сессия {target}: ждёт сканирования")
 
     deadline = seconds
     while deadline > 0:
@@ -102,8 +114,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Вход по QR")
     parser.add_argument("--password", help="пароль двухфакторной аутентификации")
     parser.add_argument("--seconds", type=int, default=600, help="сколько ждать сканирования")
+    parser.add_argument(
+        "--session",
+        help="файл сессии (по умолчанию из telegram.local.json). "
+             "Для второго аккаунта укажите свой путь",
+    )
     args = parser.parse_args()
-    return asyncio.run(run(args.password, args.seconds))
+    return asyncio.run(run(args.password, args.seconds, args.session))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import logging
 import sys
 import threading
 import traceback
+from datetime import date
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -19,11 +20,13 @@ sys.path.insert(0, str(HERE))
 from leadgen.hh import (  # noqa: E402
     AREA_MOSCOW,
     AREA_RUSSIA,
+    EmployerProfile,
     HhError,
     employer_profile,
     enrich_with_totals,
     hiring_signals,
 )
+from urllib.parse import urlparse  # noqa: E402
 from leadgen.browser import close as close_browser  # noqa: E402
 from leadgen import tenders  # noqa: E402
 from leadgen.companies import filter_by_query, load_list  # noqa: E402
@@ -80,6 +83,233 @@ def progress(run_id: int, text: str) -> None:
     log.info("[run %s] %s", run_id, text)
 
 
+def _enrich_news(run_id: int, cfg: dict) -> int:
+    """Новости как повод: свежие публикации о компании (Firecrawl Search).
+
+    Только для компаний без повода: закупка и вакансия сильнее новости.
+    Ссылка и заголовок кладутся в trigger_url/trigger_title.
+    """
+    if not (cfg.get("sources") or {}).get("news", True):
+        return 0
+    try:
+        from leadgen import news as news_mod
+
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, inn, domain FROM companies"
+                " WHERE run_id = ? AND coalesce(trigger_type, '') = ''",
+                (run_id,),
+            ).fetchall()
+        if not rows:
+            return 0
+        progress(run_id, f"Новости как повод: проверяю {len(rows)} компаний…")
+        found = 0
+        for row in rows:
+            item = news_mod.find_news(
+                row["name"] or "", row["inn"] or "", row["domain"] or "", today=date.today()
+            )
+            if not item:
+                continue
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE companies SET trigger_type = 'news', trigger_date = ?,"
+                    " trigger_url = ?, trigger_title = ? WHERE id = ?",
+                    (item.get("date") or "", item["url"], item["title"], row["id"]),
+                )
+            found += 1
+        if found:
+            progress(run_id, f"Новости как повод: найдено {found}")
+        return found
+    except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
+        log.warning("новости не сработали: %s", exc)
+        return 0
+
+
+def _enrich_activity(run_id: int, cfg: dict) -> int:
+    """hh-маркер активности: короткая сводка «что происходит в компании».
+
+    hh — не источник поиска, а индикатор: нанимает или нет, какие роли ищет.
+    Для компаний с hh-поводом сводка собирается из уже известных вакансий,
+    для остальных — поиском компании на hh по названию.
+    """
+    if not (cfg.get("sources") or {}).get("activity", True):
+        return 0
+    try:
+        from leadgen import activity as activity_mod
+
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, trigger_type, trigger_vacancies, roles"
+                " FROM companies WHERE run_id = ? AND coalesce(activity, '') = ''",
+                (run_id,),
+            ).fetchall()
+        if not rows:
+            return 0
+        progress(run_id, f"Маркер активности hh: {len(rows)} компаний…")
+        updated = 0
+        for row in rows:
+            info = None
+            if (row["trigger_type"] or "") == "hh" and row["trigger_vacancies"]:
+                roles = [r.strip() for r in (row["roles"] or "").split(";") if r.strip()][:4]
+                info = {
+                    "company": row["name"],
+                    "vacancies": row["trigger_vacancies"],
+                    "roles": roles,
+                }
+            else:
+                info = activity_mod.hh_activity(row["name"] or "")
+            text = activity_mod.summary(info, cfg)
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE companies SET activity = ?, activity_date = date('now') WHERE id = ?",
+                    (text, row["id"]),
+                )
+            updated += 1
+        return updated
+    except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
+        log.warning("маркер активности не сработал: %s", exc)
+        return 0
+
+
+def _enrich_whatsapp(run_id: int, cfg: dict) -> int:
+    """Проверить мобильные номера прогона в WhatsApp и дописать канал.
+
+    Отдельным шагом в конце: проверка идёт через браузер на golubot, это
+    секунды на номер, и делать её на каждую карточку по ходу — значит
+    растянуть прогон на часы. Один заход на весь прогон, с кэшем.
+
+    Два уровня, как и с Telegram: телефоны людей и телефоны компаний. На
+    уровне компании мобильный номер из карточки — часто личный номер
+    директора, и WhatsApp на нём такой же прямой контакт.
+    """
+    if not (cfg.get("sources") or {}).get("whatsapp", True):
+        return 0
+    try:
+        from leadgen import phones, whatsapp
+
+        ready, why = whatsapp.available()
+        if not ready:
+            log.info("WhatsApp пропущен: %s", why)
+            return 0
+
+        with connect() as conn:
+            person_rows = conn.execute(
+                "SELECT p.id AS owner_id, ch.value AS phone"
+                " FROM people p"
+                " JOIN companies c ON c.id = p.company_id"
+                " JOIN channels ch ON ch.person_id = p.id AND ch.kind = 'phone'"
+                " WHERE c.run_id = ?"
+                "   AND NOT EXISTS (SELECT 1 FROM channels w"
+                "                   WHERE w.person_id = p.id AND w.kind = 'whatsapp')",
+                (run_id,),
+            ).fetchall()
+            company_rows = conn.execute(
+                "SELECT cc.company_id AS owner_id, cc.value AS phone"
+                " FROM company_channels cc"
+                " JOIN companies c ON c.id = cc.company_id"
+                " WHERE c.run_id = ? AND cc.kind = 'phone'"
+                "   AND NOT EXISTS (SELECT 1 FROM company_channels w"
+                "                   WHERE w.company_id = cc.company_id AND w.kind = 'whatsapp')",
+                (run_id,),
+            ).fetchall()
+
+        person_targets: list[tuple[int, str]] = []
+        company_targets: list[tuple[int, str]] = []
+        seen: set[tuple[str, int, str]] = set()
+        for scope, rows, bucket in (
+            ("person", person_rows, person_targets),
+            ("company", company_rows, company_targets),
+        ):
+            for row in rows:
+                value = phones.normalize_any(row["phone"] or "")
+                if not value or not phones.is_mobile(value):
+                    continue
+                key = (scope, int(row["owner_id"]), value)
+                if key in seen:
+                    continue
+                seen.add(key)
+                bucket.append((int(row["owner_id"]), value))
+
+        if not person_targets and not company_targets:
+            return 0
+
+        progress(
+            run_id,
+            f"Проверяю мобильные номера в WhatsApp: {len(person_targets) + len(company_targets)}…",
+        )
+        found = whatsapp.check(
+            [n for _, n in person_targets] + [n for _, n in company_targets]
+        )
+        added = 0
+        with connect() as conn:
+            for person_id, number in person_targets:
+                info = found.get(number)
+                if not info or not info.get("exists"):
+                    continue
+                conn.execute(
+                    "INSERT INTO channels (person_id, kind, value, source_kind, source_url,"
+                    " is_valid, guessed, strength, check_note, found_at, last_checked_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))",
+                    (person_id, "whatsapp", number, "whatsapp",
+                     f"https://wa.me/{number}", 1, 0, 2,
+                     "номер зарегистрирован в WhatsApp"),
+                )
+                added += 1
+            for company_id, number in company_targets:
+                info = found.get(number)
+                if not info or not info.get("exists"):
+                    continue
+                conn.execute(
+                    "INSERT INTO company_channels (company_id, kind, value, source_kind,"
+                    " source_url, is_valid, strength, check_note, found_at, last_checked_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))",
+                    (company_id, "whatsapp", number, "whatsapp",
+                     f"https://wa.me/{number}", 1, 2,
+                     "номер зарегистрирован в WhatsApp"),
+                )
+                added += 1
+        if added:
+            progress(run_id, f"WhatsApp: найдено {added} номеров")
+        return added
+    except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
+        log.warning("WhatsApp не сработал: %s", exc)
+        return 0
+
+
+def _enrich_telegram(run_id: int, prepared: list[tuple], cfg: dict) -> int:
+    """Добрать Telegram по мобильным номерам всего прогона разом.
+
+    Один заход на прогон, а не запрос на карточку: `resolvePhone` требует
+    подключения к Telegram, и сорок подключений подряд — это ровно то
+    поведение, за которое аккаунт ограничивают. Кэш внутри `tg_phones`
+    добивает остальное: номер, проверенный вчера, сегодня не спрашивается.
+
+    Ошибка здесь не должна ронять прогон: контакт из извещения уже есть,
+    телеграм — добавка.
+    """
+    if not (cfg.get("sources") or {}).get("userbot", True):
+        progress(run_id, "Telegram по номерам: источник выключен в конфиге")
+        return 0
+    try:
+        from leadgen import telegram_userbot, tg_phones
+
+        ready, why = telegram_userbot.available()
+        if not ready:
+            progress(run_id, f"Telegram по номерам пропущен: {why}")
+            return 0
+        progress(
+            run_id,
+            f"Проверяю мобильные номера в Telegram: {len(prepared)} карточек…",
+        )
+        added = tg_phones.enrich([resolution for _, resolution in prepared])
+    except Exception as exc:  # noqa: BLE001 — добавка не должна ронять прогон
+        log.warning("Telegram по номерам не сработал: %s", exc)
+        return 0
+    if added:
+        progress(run_id, f"Telegram по номеру: найдено профилей {added}")
+    return added
+
+
 def collect(
     run_id: int,
     query: str,
@@ -92,6 +322,7 @@ def collect(
     source: str = "",
     region: str = "",
     city: str = "",
+    list_file: str = "",
 ) -> None:
     """Полный прогон. Ошибки не пробрасываются — они пишутся в статус прогона.
 
@@ -153,6 +384,9 @@ def collect(
                     run_id,
                     f"[{index}/{len(rows)}] {row['name']}: из базы, {row['age_text']}",
                 )
+            _enrich_news(run_id, cfg)
+            _enrich_activity(run_id, cfg)
+            _enrich_whatsapp(run_id, cfg)
             finish_run(run_id, "done", f"из базы: {len(rows)}, собрано заново: 0")
             return
 
@@ -165,7 +399,9 @@ def collect(
         registry_note = ""
 
         if source == "list":
-            csv_path = (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
+            # Загруженный клиентом список важнее файла из конфига: человек
+            # пришёл со своей базой, и искать надо в ней.
+            csv_path = list_file or (cfg.get("sources") or {}).get("company_list") or "data/companies.csv"
             pairs = load_list(csv_path)
             if not pairs:
                 finish_run(run_id, "error", f"список компаний пуст или не найден: {csv_path}")
@@ -261,10 +497,19 @@ def collect(
                 "Сайты не обхожу, контакт уже в извещении…",
             )
             manual = get_verdicts()
-            for index, signal in enumerate(signals, start=1):
-                notice = signal.notice
-                resolution = tenders.build_resolution(notice, cfg)
+            # Сначала собираем все карточки, потом один раз идём в Telegram.
+            # Раньше резолв вызывался только из пайплайна, а закупки шли мимо
+            # него: 649 телефонов из извещений до проверки не доходили вообще.
+            prepared: list[tuple] = []
+            for signal in signals:
+                resolution = tenders.build_resolution(signal.notice, cfg)
                 apply_to_resolution(resolution, manual, cfg)
+                prepared.append((signal, resolution))
+
+            _enrich_telegram(run_id, prepared, cfg)
+
+            for index, (signal, resolution) in enumerate(prepared, start=1):
+                notice = signal.notice
                 company_id = add_company(
                     run_id,
                     signal,
@@ -402,6 +647,11 @@ def collect(
                 finish_run(run_id, "error", "hh ничего не вернул по этому запросу")
                 return
 
+            # Общий найм досчитывается только у верхушки: каждый запрос —
+            # это отдельный вызов hh с паузой. Но если человек попросил 100
+            # компаний, а верхушка осталась 40, после порога силы он получит
+            # 54 и вопрос «а где остальные». Поэтому глубина не меньше лимита.
+            depth = max(depth, limit)
             progress(run_id, f"Найдено компаний: {len(signals)}. Считаю общий найм…")
             signals = enrich_with_totals(signals, top_n=depth)
 
@@ -441,6 +691,42 @@ def collect(
                 # ФНС нет employer_id, и запрос уходил на пустой адрес hh,
                 # тратя по несколько секунд на каждую из сотни компаний.
                 profile = employer_profile(signal.employer_id)
+
+            if (not profile or not profile.domain) and (cfg.get("sources") or {}).get("site_search", True):
+                # У компании из реестра ФНС домена нет. Пробуем найти сайт
+                # поиском (Firecrawl) и проверить сходство: если сайт найден —
+                # идём обычным путём, с обходом сайта и контактами.
+                found_site = None
+                try:
+                    from leadgen import sitesearch
+
+                    found_site = sitesearch.find_site(
+                        (profile.name if profile else signal.company) or "",
+                        getattr(signal, "inn", "") or "",
+                    )
+                except Exception as exc:  # noqa: BLE001 — поиск не должен ронять прогон
+                    log.warning("поиск сайта не сработал: %s", exc)
+                if found_site:
+                    host = urlparse(found_site["site"]).hostname or ""
+                    if profile is None:
+                        profile = EmployerProfile(
+                            employer_id="",
+                            name=signal.company,
+                            domain=host,
+                            site_url=found_site["site"],
+                            industries=(
+                                [getattr(signal, "segment", "")]
+                                if getattr(signal, "segment", "") else []
+                            ),
+                        )
+                    else:
+                        profile.domain = host
+                        profile.site_url = found_site["site"]
+                    progress(
+                        run_id,
+                        f"[{index}/{len(picked)}] {signal.company}: сайт найден "
+                        f"(сходство {found_site['score']:.0%}) — обхожу",
+                    )
 
             if not profile or not profile.domain:
                 # Компания без сайта: у реестра ФНС домена нет вовсе. Но ЕГРЮЛ
@@ -538,7 +824,7 @@ def collect(
             # Причина «нет телефона» должна быть видна в карточке: иначе
             # пустой контакт читается как небрежность сбора.
             note = " ".join(
-                part for part in (pipeline.egrul.last_note, pipeline.companium_note) if part
+                part for part in (pipeline.site_note, pipeline.egrul.last_note, pipeline.companium_note) if part
             )
             company_id = add_company(
                 run_id,
@@ -568,6 +854,9 @@ def collect(
                 summary = f"{summary}. {registry_note}"
         else:
             summary = f"из базы: {reused_total}, собрано заново: {fresh_total}"
+        _enrich_news(run_id, cfg)
+        _enrich_activity(run_id, cfg)
+        _enrich_whatsapp(run_id, cfg)
         finish_run(run_id, "done", summary)
     except HhError as exc:
         finish_run(run_id, "error", f"hh: {exc}")

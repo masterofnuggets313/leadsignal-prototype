@@ -611,6 +611,7 @@ class TenderSignal:
     trigger_share: float | None = None
     strength: str = "tender"
     employer_id: str = ""
+    published_at: str = ""
     sample_vacancy_url: str = ""
     site: str = ""
     inn: str = ""

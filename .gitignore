@@ -4,6 +4,9 @@ telegram.local.json
 *.local.json
 !*.local.example.json
 .env
+# Ключ подписи сессионных кук: с ним подделывается вход любого пользователя
+session.key
+webapp/session.key
 
 # Сессия Telethon = полный доступ к аккаунту. Никогда в git.
 *.session

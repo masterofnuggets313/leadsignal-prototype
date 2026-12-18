@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LeadSignal — прототип лидогенератора</title>
+<title>LeadSignal — поиск ЛПР</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -11,193 +11,161 @@
 <header class="topbar">
   <div class="brand">
     <span class="dot"></span>
-    LeadSignal
-    <span class="badge">прототип</span>
+    <span class="brand-name">LeadSignal</span>
+    <span class="brand-sub">поиск ЛПР</span>
   </div>
-  <div id="runLabel" class="muted">загрузка…</div>
+  <div class="topbar-right">
+    <span id="runLabel" class="muted small"></span>
+    <button id="themeToggle" class="theme-toggle" type="button" aria-label="Переключить тему" title="Светлая / тёмная тема">
+      <span class="tt-sun">☀</span><span class="tt-knob"></span><span class="tt-moon">☾</span>
+    </button>
+  </div>
 </header>
 
-<section class="search">
-  <form id="searchForm">
-    <div class="s-row">
-      <label class="s-field s-grow">
-        <span class="s-label">Ниша или отрасль</span>
-        <input type="text" id="query"
-               placeholder="клининг"
-               autocomplete="off">
-      </label>
-      <label class="s-field">
-        <span class="s-label">Регион</span>
-        <select id="region"><option value="">Все регионы</option></select>
-      </label>
-      <label class="s-field">
-        <span class="s-label">Город</span>
-        <select id="city"><option value="">Все города</option></select>
-      </label>
-      <button type="submit" id="runBtn" class="s-go">Найти</button>
+<main class="page">
+
+  <section class="hero">
+    <h1>Найдите ЛПР и повод позвонить</h1>
+    <p class="hero-sub">Опишите нишу или загрузите свою базу — инструмент найдёт компанию, человека и канал для первого касания.</p>
+  </section>
+
+  <!-- Блок 1. Что ищем -->
+  <section class="panel" id="panelSearch">
+    <div class="panel-head">
+      <span class="step">1</span>
+      <h2>Что ищем</h2>
+      <span class="panel-cap">ниша, регион или своя база</span>
+    </div>
+    <form id="searchForm" autocomplete="off">
+      <div class="search-row">
+        <input id="query" class="input-big" type="text"
+               placeholder="Например: клининг, строительство, логистика">
+        <button type="submit" id="runBtn" class="btn-primary btn-big">Найти&nbsp;&nbsp;→</button>
+      </div>
+      <div class="search-row2">
+        <label class="sel"><span>Регион</span>
+          <select id="region"><option value="">Все регионы</option></select>
+        </label>
+        <label class="sel"><span>Город</span>
+          <select id="city"><option value="">Все города</option></select>
+        </label>
+        <span class="hint">необязательно — сузит выдачу</span>
+      </div>
+      <div class="divider"><span>или</span></div>
+      <div class="upload-row">
+        <span class="upload-title">↑ Загрузить свою базу CSV</span>
+        <span class="hint">name, site, inn, city — обязательна только name</span>
+        <input type="file" id="fileInput" accept=".csv,text/csv" hidden>
+        <button type="button" id="fileBtn" class="btn-ghost btn-sm">Выбрать файл</button>
+        <span id="fileStatus" class="file-status"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- Блок 2. Настройки -->
+  <section class="panel" id="panelSettings">
+    <div class="panel-head">
+      <span class="step">2</span>
+      <h2>Настройки</h2>
+      <span class="panel-cap">откуда брать компании и что собирать</span>
     </div>
 
-    <div class="s-hint" id="queryHint">Пишите нишу клиента, а не должность: клининг, строительство, логистика</div>
-
-    <div class="s-row s-row-2">
-      <div class="s-field">
-        <span class="s-label">Откуда брать компании</span>
-        <div class="chips" id="sourceChips">
-          <button type="button" class="chip-btn" data-source="tenders"
-                  title="Извещения ЕИС: заказчик сам публикует ФИО, почту и телефон ответственного лица">
-            Закупки ЕИС
-          </button>
-          <button type="button" class="chip-btn" data-source="msp"
-                  title="Официальные данные ФНС: компании по нише, субъекту и виду деятельности, с ИНН. Сайта и контактов там нет, их ищем дальше">
-            Реестр ФНС
-          </button>
-          <button type="button" class="chip-btn" data-source="hh"
-                  title="Вакансии и сайты: кто нанимает, контакты с сайта компании">
-            Вакансии и сайты
-          </button>
-          <button type="button" class="chip-btn" data-source="list"
-                  title="Готовый файл data/companies.csv, не поиск. Ниша отбирает из него по названию, отрасли и городу; если в файле ничего не подходит, прогон скажет об этом, а не отдаст весь список">
-            Список компаний
-          </button>
-          <button type="button" class="chip-btn" data-source="base"
-                  title="Только то, что уже собрано. Внешние сервисы не вызываются">
-            Из базы
-          </button>
-        </div>
-      </div>
-      <div class="s-field">
-        <span class="s-label">Что показать в таблице</span>
-        <div class="chips" id="collectChips">
-          <label class="chip-check" title="ФИО и должность человека, к которому идем">
-            <input type="checkbox" data-collect="person" checked> ЛПР
-          </label>
-          <label class="chip-check" title="Рабочая почта, у каждой отметка проверки">
-            <input type="checkbox" data-collect="email" checked> Почта
-          </label>
-          <label class="chip-check" title="Телефон и его владелец: человек или компания">
-            <input type="checkbox" data-collect="phone" checked> Телефон
-          </label>
-          <label class="chip-check" title="Telegram, VK и другие публичные профили">
-            <input type="checkbox" data-collect="messenger" checked> Мессенджеры
-          </label>
-          <label class="chip-check" title="Цена и срок закупки: бюджет и повод для звонка">
-            <input type="checkbox" data-collect="deal" checked> Цена и срок
-          </label>
-        </div>
-      </div>
-      <div class="s-field s-count">
-        <span class="s-label">Сколько компаний</span>
-        <div class="s-range">
-          <input type="range" id="countRange" min="0" max="4" step="1" value="2"
-                 aria-label="Сколько компаний собрать">
-          <output id="countValue" for="countRange">50</output>
-        </div>
-      </div>
+    <div class="set-label">Откуда брать компании</div>
+    <div class="chips" id="sourceChips">
+      <button type="button" class="chip-btn" data-source="tenders">Закупки ЕИС</button>
+      <button type="button" class="chip-btn active" data-source="msp">Реестр ФНС</button>
+      <button type="button" class="chip-btn" data-source="hh">Вакансии hh</button>
+      <button type="button" class="chip-btn" data-source="list">Список компаний</button>
+      <button type="button" class="chip-btn" data-source="base">Из базы</button>
     </div>
 
-    <details class="s-adv" id="icpBox">
-      <summary>Портрет клиента (по желанию)</summary>
-      <div class="icp-body">
-        <p class="icp-hint">
-          Шаг не обязательный. Опишите, что продаете и кому: система вытащит
-          отрасли, роли, боли и поводы для звонка. Потом кнопкой подставит
-          отрасль в поиск. Без этого шага все работает так же.
-        </p>
-        <textarea id="icpText" rows="3"
-                  placeholder="Например: сервис холодного обзвона для клининговых компаний. Ищем руководителя отдела продаж и коммерческого директора. Работаем со средним бизнесом."></textarea>
-        <div class="icp-actions">
-          <button type="button" id="icpBtn" class="ghost">Разобрать описание</button>
-          <button type="button" id="icpApply" class="ghost hidden">Подставить отрасль в поиск</button>
+    <div class="set-row">
+      <span class="set-label">Сколько компаний</span>
+      <input type="range" id="countRange" min="0" max="5" step="1" value="2" aria-label="Сколько компаний собрать">
+      <output id="countValue" class="mono strong">50</output>
+      <span class="muted small">компаний</span>
+    </div>
+
+    <div class="set-label">Что собирать</div>
+    <div class="chips" id="collectChips">
+      <label class="chip-check"><input type="checkbox" data-collect="person" checked><span>ЛПР</span></label>
+      <label class="chip-check"><input type="checkbox" data-collect="email" checked><span>Почта</span></label>
+      <label class="chip-check"><input type="checkbox" data-collect="phone" checked><span>Телефон</span></label>
+      <label class="chip-check"><input type="checkbox" data-collect="messenger" checked><span>Мессенджеры</span></label>
+      <label class="chip-check"><input type="checkbox" data-collect="deal" checked><span>Цена и срок</span></label>
+    </div>
+
+    <details class="more" id="icpBox">
+      <summary>Портрет клиента — описать продукт словами (необязательно)</summary>
+      <div class="more-body">
+        <textarea id="icpText" rows="3" placeholder="Например: сервис холодного обзвона для клининговых компаний. Ищем руководителя отдела продаж и коммерческого директора."></textarea>
+        <div class="more-actions">
+          <button type="button" id="icpBtn" class="btn-ghost btn-sm">Разобрать описание</button>
+          <button type="button" id="icpApply" class="btn-ghost btn-sm hidden">Подставить отрасль в поиск</button>
         </div>
         <div id="icpOut" class="icp-out hidden"></div>
       </div>
     </details>
 
-    <details class="s-adv">
-      <summary>Дополнительно (можно не трогать)</summary>
-      <div class="s-row">
-        <select id="source" title="Откуда брать компании: вакансии, закупки, список или база">
-          <option value="">источник: как в конфиге</option>
-          <option value="hh">вакансии hh</option>
-          <option value="tenders">закупки ЕИС</option>
-          <option value="msp">реестр ФНС</option>
-          <option value="list">список компаний</option>
-          <option value="base">только из базы</option>
-        </select>
-        <select id="area">
-          <option value="msk" selected>Москва</option>
-          <option value="ru">Россия</option>
-        </select>
-        <select id="pages">
-          <option value="2">2 страницы</option>
-          <option value="3" selected>3 страницы</option>
-          <option value="5">5 страниц</option>
-        </select>
-        <select id="strength">
-          <option value="hot">только hot</option>
-          <option value="warm" selected>от warm</option>
-          <option value="weak">от weak</option>
-        </select>
-        <select id="limit" title="То же, что ползунок «Сколько компаний» в строке поиска">
-          <option value="10">10 компаний</option>
-          <option value="20">20 компаний</option>
-          <option value="50" selected>50 компаний</option>
-          <option value="70">70 компаний</option>
-          <option value="100">100 компаний</option>
-          <option value="200">200 компаний</option>
-        </select>
-        <button type="button" id="baseBtn" class="ghost"
-                title="Показать то, что уже есть в базе по этому запросу. Внешние API не вызываются.">Из базы</button>
-        <button type="button" id="exportBtn" class="ghost"
-                title="Скачать то, что на экране: ФИО, должность, телеграм, почта, соцсети. CSV для Excel.">Выгрузить CSV</button>
+    <details class="more">
+      <summary>Дополнительно</summary>
+      <div class="more-body more-grid">
+        <label class="sel"><span>Территория hh</span>
+          <select id="area"><option value="msk" selected>Москва</option><option value="ru">Вся Россия</option></select>
+        </label>
+        <label class="sel"><span>Страниц выдачи</span>
+          <select id="pages"><option value="2">2</option><option value="3">3</option><option value="5">5</option><option value="10" selected>10</option></select>
+        </label>
+        <label class="sel"><span>Сила сигнала</span>
+          <select id="strength"><option value="hot">только hot</option><option value="warm" selected>от warm</option><option value="weak">от weak</option><option value="micro">от micro</option></select>
+        </label>
+        <label class="sel"><span>Режим</span>
+          <select id="mode"><option value="auto" selected>как в конфиге</option><option value="collect">собрать заново</option><option value="base">только из базы</option></select>
+        </label>
       </div>
     </details>
-  </form>
-  <div id="progress" class="progress hidden">
-    <span class="spinner"></span>
-    <span id="progressText">…</span>
-  </div>
-  <div id="baseInfo" class="base-info hidden"></div>
-</section>
+  </section>
 
-<section class="stats" id="stats"></section>
-
-<section class="filters hidden" id="filters"></section>
-
-<section class="precision hidden" id="precision"></section>
-
-<div id="sourceNote" class="source-note hidden"></div>
-
-<section class="table-wrap">
-  <table id="leadsTable">
-    <thead>
-      <tr>
-        <th>Потенциал</th>
-        <th>Компания</th>
-        <th id="thSignal">Сигнал</th>
-        <th id="thHiring">Найм</th>
-        <th id="thPerson">ЛПР</th>
-        <th id="thScore">Score</th>
-        <th id="thChannel">Телефон и канал</th>
-        <th>Статус</th>
-      </tr>
-    </thead>
-    <tbody id="leadsBody"></tbody>
-  </table>
-  <div id="empty" class="empty hidden"></div>
-</section>
-
-<div id="overlay" class="overlay"></div>
-<aside id="drawer" class="drawer">
-  <div class="drawer-head">
-    <div>
-      <h2 id="dName">—</h2>
-      <div class="sub" id="dDomain"></div>
+  <!-- Блок 3. Прогресс -->
+  <section class="panel panel-progress" id="panelProgress">
+    <div class="panel-head">
+      <span class="step" id="stepProgress">3</span>
+      <h2>Прогресс</h2>
+      <span class="panel-cap" id="progressMeta">ожидает запуска</span>
     </div>
-    <button class="close" id="dClose" aria-label="Закрыть">&times;</button>
-  </div>
-  <div class="drawer-body" id="dBody"></div>
-</aside>
+    <div class="progress"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="progress-row">
+      <span id="progressText" class="mono small">—</span>
+      <span id="progressPct" class="mono small accent">0%</span>
+    </div>
+  </section>
+
+  <!-- Результаты -->
+  <section id="results">
+    <div class="results-head">
+      <h2 id="resultsTitle">Результаты</h2>
+      <span id="resultsSummary" class="muted"></span>
+    </div>
+    <div class="results-tools">
+      <div class="chips" id="tierChips">
+        <button type="button" class="chip-btn active" data-tier="all">Все</button>
+        <button type="button" class="chip-btn" data-tier="hot">Горячие</button>
+        <button type="button" class="chip-btn" data-tier="warm">Тёплые</button>
+        <button type="button" class="chip-btn" data-tier="cold">Холодные</button>
+      </div>
+      <input id="searchBox" class="input" type="text" placeholder="Поиск по компании или ФИО…">
+      <button type="button" id="exportBtn" class="btn-ghost btn-sm">Выгрузить CSV</button>
+    </div>
+    <div id="cards" class="cards"></div>
+    <div id="empty" class="empty hidden"></div>
+  </section>
+
+</main>
+
+<div id="modal" class="modal hidden" aria-hidden="true">
+  <div class="modal-backdrop" id="modalBackdrop"></div>
+  <div class="modal-body" id="modalBody" role="dialog" aria-modal="true"></div>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

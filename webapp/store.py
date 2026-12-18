@@ -146,6 +146,41 @@ CREATE TABLE IF NOT EXISTS channel_verdicts (
     PRIMARY KEY (kind, value)
 );
 
+-- Журнал наблюдений: что и когда мы видели у компании.
+--
+-- Зачем отдельная таблица. `channels.found_at` отвечает только за один
+-- канал одной карточки: он перезаписывается вместе с ней и не помнит, что
+-- было в прошлом прогоне. А вопрос клиента звучит иначе — «когда у них
+-- сменился закупщик». Для этого нужна история по компании целиком.
+--
+-- Строка здесь — не событие, а факт: «этот человек (или этот канал) есть
+-- у компании, впервые замечен тогда-то, последний раз тогда-то». Повторный
+-- прогон не добавляет строку, а сдвигает `last_seen`. Поэтому таблица не
+-- растёт от числа прогонов и отвечает на вопрос одним запросом.
+CREATE TABLE IF NOT EXISTS observations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_key TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    first_seen  TEXT NOT NULL,
+    last_seen   TEXT NOT NULL,
+    run_id      INTEGER,
+    UNIQUE (company_key, kind, value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_observations_key ON observations(company_key);
+
+-- Сохранённые выборки: «клининг Москва до 5 млн» в один клик.
+-- Фильтры лежат JSON-строкой, а не колонками: набор фильтров меняется
+-- быстрее, чем схема, и миграция на каждый новый фильтр тут не нужна.
+CREATE TABLE IF NOT EXISTS saved_views (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    email      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    filters    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (email, name)
+);
 CREATE INDEX IF NOT EXISTS idx_companies_run ON companies(run_id);
 CREATE INDEX IF NOT EXISTS idx_people_company ON people(company_id);
 CREATE INDEX IF NOT EXISTS idx_channels_person ON channels(person_id);
@@ -280,7 +315,49 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
         # компании, и интерфейс подсвечивает чип по умолчанию, а не тот,
         # которым пользовались. На демонстрации это путает.
         "runs": [("source", "TEXT DEFAULT ''")],
-        "companies": [("reuse_note", "TEXT DEFAULT ''")],
+        "companies": [
+            ("reuse_note", "TEXT DEFAULT ''"),
+            # Поля карточки компании из ЕГРЮЛ. Раньше отрасль хранилась только
+            # текстом ОКВЭД-описания, а города и региона не было вовсе: их
+            # вытаскивали из адреса на каждом чтении. Отдельные колонки нужны,
+            # чтобы по ним можно было фильтровать и считать, а не разбирать
+            # строку заново в каждом запросе.
+            # ОГРН — из модели «Компания» в ТЗ. Приходит из DaData вместе с
+            # ИНН, но раньше не сохранялся: в карточке его не было вовсе.
+            ("ogrn", "TEXT DEFAULT ''"),
+            # Численность сотрудников. Бесплатный тариф DaData это поле не
+            # отдаёт, платный «Расширенный» отдаёт. Колонка и запись готовы
+            # заранее: когда появится ключ, наполнение пойдёт тем же
+            # backfill-egrul.py без правки кода.
+            ("employees", "INTEGER"),
+            # Повод: тип и дата. Раньше тип угадывался по наличию извещения
+            # на чтении, а дата вакансии не сохранялась вовсе.
+            ("trigger_type", "TEXT DEFAULT ''"),
+            ("trigger_date", "TEXT DEFAULT ''"),
+            # Новость как повод: ссылка на публикацию и заголовок.
+            ("trigger_url", "TEXT DEFAULT ''"),
+            ("trigger_title", "TEXT DEFAULT ''"),
+            # Маркер активности компании (hh): краткая сводка «что происходит».
+            ("activity", "TEXT DEFAULT ''"),
+            ("activity_date", "TEXT DEFAULT ''"),
+            ("okved", "TEXT DEFAULT ''"),
+            ("city", "TEXT DEFAULT ''"),
+            ("region", "TEXT DEFAULT ''"),
+            ("egrul_at", "TEXT DEFAULT ''"),
+            # Повод. Раньше ниша, цена и срок жили только в data/tenders.json и
+            # подклеивались на чтении по номеру из URL. Из-за этого фильтры по
+            # цене и сроку были невозможны в принципе: в базе нечего было
+            # отбирать. ТЗ требует нишу и город отдельными полями — это они.
+            ("niche", "TEXT DEFAULT ''"),
+            ("price", "REAL"),
+            ("deadline", "TEXT DEFAULT ''"),
+        ],
+        "people": [
+            # ТЗ, модель «Человек»: ФИО, должность, класс роли, источники,
+            # дата первого появления. Даты не было — и вопрос «когда у них
+            # сменился закупщик» не имел ответа даже в теории.
+            ("first_seen", "TEXT DEFAULT ''"),
+        ],
         "channels": [
             ("found_at", "TEXT DEFAULT ''"),
             ("last_checked_at", "TEXT DEFAULT ''"),
@@ -356,14 +433,32 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 company_channels=None) -> int:
     """Компания = сигнал найма + профиль работодателя + юрлицо из ЕГРЮЛ."""
     roles = "; ".join(signal.roles[:5]) if signal.roles else ""
+    # Повод пишется в карточку сразу, а не подклеивается из JSON на чтении:
+    # иначе фильтры по нише, цене и сроку не работают, а карточка зависит от
+    # того, на месте ли файл извещений.
+    notice = getattr(signal, "notice", None)
+    niche = (getattr(notice, "niche", "") or "")
+    price = getattr(notice, "price", None)
+    deadline = (getattr(notice, "deadline", "") or "")
+    # Тип повода: закупка, вакансия или ничего (список, реестр). Дата повода —
+    # дата публикации вакансии из hh; у закупки её в источнике нет, там есть
+    # только дедлайн, и он лежит в отдельном поле.
+    trigger_date = (getattr(signal, "published_at", "") or "")[:10]
+    if notice is not None:
+        trigger_type = "tender"
+    elif getattr(signal, "sample_vacancy_url", "") or getattr(signal, "vacancies", 0):
+        trigger_type = "hh"
+    else:
+        trigger_type = ""
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO companies (run_id, name, domain, industry, size, rating,"
             " rating_count, total_open, trigger_vacancies, trigger_share, strength,"
             " employer_id, site_url, vacancy_url, address, accredited_it, roles, profile_ok,"
-            " inn, legal_name, legal_status, director_name, director_post,"
-            " entity_confirmed, egrul_note)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " inn, ogrn, employees, legal_name, legal_status, director_name, director_post,"
+            " entity_confirmed, egrul_note, niche, price, deadline,"
+            " trigger_type, trigger_date)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run_id,
                 (profile.name if profile and profile.name else signal.company),
@@ -400,12 +495,19 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 # ИНН из реестра МСП настоящий и приходит без ЕГРЮЛ. Терять его
                 # нельзя: это единственный идентификатор компании в карточке.
                 (party.inn if party else getattr(signal, "inn", "")),
+                (party.ogrn if party else ""),
+                (party.employee_count if party else None),
                 (party.short_name or party.name) if party else "",
                 (party.status if party else ""),
                 (party.director_person if party else ""),
                 (party.director_post if party else ""),
                 1 if (party and party.confirmed_by_inn) else 0,
                 egrul_note,
+                niche,
+                price,
+                deadline,
+                trigger_type,
+                trigger_date,
             ),
         )
         company_id = int(cur.lastrowid)
@@ -427,6 +529,10 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                     channel.last_checked_at or (_now() if channel.check_note else ""),
                 ),
             )
+        # Каналы компании попадают в журнал сразу, тем же соединением.
+        # Люди добавляются отдельным вызовом из `add_person`: на момент
+        # сохранения компании их ещё нет.
+        note_observations(company_id, conn)
         return company_id
 
 
@@ -434,7 +540,8 @@ def add_person(company_id: int, person, resolution) -> int:
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO people (company_id, full_name, role, role_class, score,"
-            " verdict, sources_agree, reasons) VALUES (?,?,?,?,?,?,?,?)",
+            " verdict, sources_agree, reasons, first_seen)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 company_id,
                 person.full_name,
@@ -444,6 +551,7 @@ def add_person(company_id: int, person, resolution) -> int:
                 resolution.verdict,
                 resolution.sources_agree,
                 "; ".join(resolution.reasons),
+                _now(),
             ),
         )
         person_id = int(cur.lastrowid)
@@ -474,7 +582,140 @@ def add_person(company_id: int, person, resolution) -> int:
                 " VALUES (?,?,?,?)",
                 (person_id, item.source_kind, item.url, item.quote),
             )
+        # Человек и его каналы — в журнал наблюдений. Именно эта строка
+        # отвечает на вопрос «когда появился закупщик и когда он сменился».
+        note_observations(company_id, conn)
         return person_id
+
+
+def note_observations(company_id: int, conn: sqlite3.Connection | None = None) -> int:
+    """Отметить в журнале, что мы сегодня видели у компании.
+
+    Вызывается после сохранения карточки, а не во время: журнал описывает
+    итог, а не процесс. Повторный прогон не плодит строки — у существующей
+    пары «компания + контакт» сдвигается `last_seen`, поэтому по таблице
+    видно и когда контакт появился, и жив ли он сейчас.
+
+    Ключ компании считается тем же выражением, что и дедупликация в выдаче:
+    ИНН, потом домен, потом название. Если бы ключи расходились, журнал
+    показывал бы историю не той компании.
+
+    `conn` передаётся снаружи, когда вызов идёт внутри уже открытой
+    транзакции. Второе соединение к тому же файлу в этот момент встанет
+    в «database is locked» и уронит сохранение карточки.
+    """
+    if conn is not None:
+        return _note_observations(conn, company_id)
+    with connect() as own:
+        return _note_observations(own, company_id)
+
+
+def _note_observations(conn: sqlite3.Connection, company_id: int) -> int:
+    now = _now()
+    key = _base_key("c")
+    run_row = conn.execute(
+        "SELECT run_id FROM companies WHERE id = ?", (company_id,)
+    ).fetchone()
+    run_id = int(run_row["run_id"]) if run_row else 0
+
+    touched = 0
+    # Три источника строк: человек, его личные каналы и каналы компании.
+    # Даты подставляются параметрами, а не выражением: `first_seen` и
+    # `last_seen` при первом появлении совпадают.
+    sources = (
+        "SELECT {key}, 'person', p.full_name, ?, ?, ? FROM companies c"
+        " JOIN people p ON p.company_id = c.id"
+        " WHERE c.id = ? AND coalesce(p.full_name,'') <> ''",
+        # Гипотезы по шаблону в журнал не идут: `ivan.petrov@` — это не
+        # контакт, а обещание его найти. Иначе история компании заполняется
+        # шестью догадками и настоящий канал в ней теряется.
+        "SELECT {key}, 'person_channel', ch.kind || ':' || ch.value, ?, ?, ?"
+        " FROM companies c JOIN people p ON p.company_id = c.id"
+        " JOIN channels ch ON ch.person_id = p.id"
+        " WHERE c.id = ? AND coalesce(ch.value,'') <> '' AND ch.guessed = 0",
+        "SELECT {key}, 'company_channel', cc.kind || ':' || cc.value, ?, ?, ?"
+        " FROM companies c JOIN company_channels cc ON cc.company_id = c.id"
+        " WHERE c.id = ? AND coalesce(cc.value,'') <> ''",
+    )
+    for template in sources:
+        cur = conn.execute(
+            "INSERT INTO observations"
+            " (company_key, kind, value, first_seen, last_seen, run_id)"
+            " " + template.format(key=key) +
+            " ON CONFLICT(company_key, kind, value) DO UPDATE SET"
+            "   first_seen = min(observations.first_seen, excluded.first_seen),"
+            "   last_seen = max(observations.last_seen, excluded.last_seen),"
+            "   run_id = excluded.run_id",
+            (now, now, run_id, company_id),
+        )
+        touched += max(cur.rowcount, 0)
+    return touched
+
+
+def save_view(email: str, name: str, filters: dict) -> int:
+    """Сохранить набор фильтров под именем. Одно имя — одна выборка."""
+    email = (email or "").strip().lower()
+    name = (name or "").strip()
+    if not email or not name:
+        raise ValueError("нужны почта и название выборки")
+    payload = json.dumps(filters or {}, ensure_ascii=False)
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO saved_views (email, name, filters, created_at)"
+            " VALUES (?,?,?,datetime('now'))"
+            " ON CONFLICT(email, name) DO UPDATE SET"
+            "   filters = excluded.filters, created_at = excluded.created_at",
+            (email, name, payload),
+        )
+        row = conn.execute(
+            "SELECT id FROM saved_views WHERE email = ? AND name = ?", (email, name)
+        ).fetchone()
+    return int(row["id"]) if row else 0
+
+
+def list_views(email: str) -> list[dict]:
+    email = (email or "").strip().lower()
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, name, filters, created_at FROM saved_views"
+            " WHERE email = ? ORDER BY created_at DESC, id DESC",
+            (email,),
+        ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            filters = json.loads(row["filters"] or "{}")
+        except (TypeError, ValueError):
+            filters = {}
+        out.append({
+            "id": row["id"],
+            "name": row["name"],
+            "filters": filters,
+            "created_at": row["created_at"],
+        })
+    return out
+
+
+def delete_view(email: str, view_id: int) -> bool:
+    email = (email or "").strip().lower()
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM saved_views WHERE email = ? AND id = ?", (email, int(view_id))
+        )
+    return bool(cur.rowcount)
+
+
+def company_observations(company_id: int) -> list[dict]:
+    """История компании: что и когда впервые увидели, когда видели в последний раз."""
+    key = _base_key("c")
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT o.kind, o.value, o.first_seen, o.last_seen FROM observations o"
+            f" WHERE o.company_key = (SELECT {key} FROM companies c WHERE c.id = ?)"
+            " ORDER BY o.first_seen ASC, o.value ASC",
+            (company_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def list_runs() -> list[dict]:
@@ -501,8 +742,13 @@ SELECT
     c.total_open, c.trigger_vacancies, c.trigger_share, c.strength,
     c.employer_id, c.site_url, c.vacancy_url, c.address, c.accredited_it,
     c.roles, c.profile_ok,
-    c.inn, c.legal_name, c.legal_status, c.director_name, c.director_post,
+    c.inn, c.ogrn, c.employees, c.legal_name, c.legal_status, c.director_name, c.director_post,
     c.entity_confirmed, c.egrul_note, c.reuse_note,
+    -- Повод и территория: по этим полям работают фильтры ниши, города,
+    -- цены и срока подачи. Без них строка неполная, и фильтровать нечего.
+    c.niche, c.price, c.deadline, c.city, c.region, c.okved,
+    c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title,
+    c.activity, c.activity_date,
     p.id            AS person_id,
     p.full_name     AS person,
     p.role          AS role,
@@ -620,6 +866,18 @@ def list_leads(run_id: int) -> list[dict]:
             "channels": personal,
         }] if row["person_id"] else []
         row.update(tier_mod.classify(people, company_channels))
+        # Каналы человека и компании — для карточек в интерфейсе: без них
+        # карточка знала только best_kind/best_value и показывала «каналов нет».
+        row["channels"] = [
+            {"kind": c.get("kind") or "", "value": c.get("value") or "",
+             "status": c.get("status") or "", "guessed": bool(c.get("guessed"))}
+            for c in personal if c.get("status") != "rejected"
+        ]
+        row["company_channels"] = [
+            {"kind": c.get("kind") or "", "value": c.get("value") or "",
+             "status": c.get("status") or "", "guessed": bool(c.get("guessed"))}
+            for c in company_channels if c.get("status") != "rejected"
+        ][:6]
         # Сам номер в строке списка. Без него в таблице стоял «телефона нет»
         # у компании, у которой номер есть: владелец номера считался, а
         # значение не выбиралось вовсе.
@@ -646,21 +904,33 @@ def list_leads(run_id: int) -> list[dict]:
 def _best_phone(people: list[dict], company_channels: list[dict]) -> tuple[str, str]:
     """Лучший номер карточки и его владелец.
 
-    Сначала личный номер человека, потом номер компании. Обратный порядок
-    означал бы, что у компании с общим номером и найденным ЛПР в карточке
-    виден reception, и продавец звонит не тому, к кому шел.
+    Сначала мобильный человека, потом рабочий, потом номер компании. Обратный
+    порядок означал бы, что у компании с общим номером и найденным ЛПР в
+    карточке виден reception, и продавец звонит не тому, к кому шел.
+
+    Владельца решает `phones.owner`, а не этот цикл: городской номер рядом с
+    ФИО — рабочий номер отдела, а не личный канал. Раньше здесь возвращалось
+    «личный» на любой номер человека, и в выгрузку уходило «личный» у приёмной.
     """
+    fallback = ""
     for person in people:
         for channel in person.get("channels") or []:
-            if (
-                channel.get("kind") == "phone"
-                and channel.get("status") != "rejected"
-                and not channel.get("guessed")
-            ):
-                return channel.get("value") or "", "личный"
+            if channel.get("kind") != "phone":
+                continue
+            if channel.get("status") == "rejected" or channel.get("guessed"):
+                continue
+            value = channel.get("value") or ""
+            kind = phones.owner(value, "person")
+            if kind == phones.OWNER_PERSONAL:
+                return value, kind
+            if not fallback:
+                fallback = value
+    if fallback:
+        return fallback, phones.owner(fallback, "person")
     for channel in company_channels:
         if channel.get("kind") == "phone" and channel.get("status") != "rejected":
-            return channel.get("value") or "", "компании"
+            value = channel.get("value") or ""
+            return value, phones.owner(value, "company")
     return "", ""
 
 
@@ -727,6 +997,9 @@ def get_lead(company_id: int) -> dict | None:
         data["phone_owner"] = phone_owner
     data["arbiter"] = get_arbiter(company_id)
     data["status"] = status["value"] if status else "new"
+    # История по компании, а не по этому снимку: когда впервые увидели
+    # человека, когда — каждый канал, и живы ли они сейчас.
+    data["observations"] = company_observations(company_id)
     return data
 
 
@@ -1523,7 +1796,8 @@ def count_base_companies() -> int:
         return _base_company_count(conn)
 
 
-def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> list[dict]:
+def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0,
+                        ids: list[int] | None = None) -> list[dict]:
     """Компании из накопленной базы — по одной строке на домен.
 
     Это выдача «без сбора»: если десять клиентов просят одно и то же, все
@@ -1547,11 +1821,26 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> li
     # с запасом — иначе при узком запросе вернётся меньше, чем просили.
     fetch = max(limit * 5, limit + 20) if tokens else limit
 
+    by_id = bool(ids)
     with connect() as conn:
-        if run_id:
+        if by_id:
+            # Выгрузка ровно того, что на экране: клиент присылает id строк
+            # после всех фильтров. Повторять фильтрацию на сервере значило бы
+            # завести вторую копию правил и однажды разойтись с первой.
+            marks = ",".join("?" * len(ids))
             rows = conn.execute(
                 "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
-                "       r.created_at"
+                "       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, r.created_at"
+                " FROM companies c JOIN runs r ON c.run_id = r.id"
+                f" WHERE c.id IN ({marks})"
+                " ORDER BY c.id DESC",
+                tuple(int(i) for i in ids),
+            ).fetchall()
+            family = _company_family(conn, [row["id"] for row in rows])
+        elif run_id:
+            rows = conn.execute(
+                "SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
+                "       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
                 " WHERE r.id = ?"
                 " ORDER BY c.id DESC"
@@ -1563,7 +1852,7 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> li
             key = _base_key("c")
             rows = conn.execute(
                 f"SELECT c.id, c.name, c.domain, c.industry, c.roles, c.legal_name,"
-                f"       {key} AS base_key, r.created_at"
+                f"       c.inn, c.ogrn, c.employees, c.vacancy_url, c.trigger_type, c.trigger_date, c.trigger_url, c.trigger_title, c.activity, c.activity_date, {key} AS base_key, r.created_at"
                 " FROM companies c JOIN runs r ON c.run_id = r.id"
                 " WHERE r.status = 'done'"
                 # Оставляем только самый свежий снимок каждой карточки.
@@ -1583,7 +1872,7 @@ def list_base_companies(limit: int = 50, query: str = "", run_id: int = 0) -> li
     out: list[dict] = []
     for row in rows:
         domain = (row["domain"] or "").lower()
-        card = family.get(row["id"] if run_id else row["base_key"]) or {
+        card = family.get(row["id"] if (run_id or by_id) else row["base_key"]) or {
             "people": [], "company_channels": []
         }
         people = card["people"]
@@ -1628,7 +1917,29 @@ _CHANNEL_ORDER = ["telegram", "email", "vk", "github", "habr", "tenchat",
                   "linkedin", "x", "ok", "dzen", "site"]
 
 
-def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict]:
+def _source_of(channels: list[dict]) -> str:
+    """Ссылка на публикацию, из которой взят канал.
+
+    У закупок это ссылка на извещение, у компаний из списка её нет — и
+    колонка «Источник» оставалась пустой у всех. Ссылка лежит у самого
+    канала (`source_url`), туда и смотрим: сначала среди подтверждённых,
+    потом среди любых, но не среди догадок по шаблону.
+    """
+    for channel in channels or []:
+        if channel.get("guessed"):
+            continue
+        url = (channel.get("source_url") or "").strip()
+        if url:
+            return url
+    for channel in channels or []:
+        url = (channel.get("source_url") or "").strip()
+        if url:
+            return url
+    return ""
+
+
+def export_rows(query: str = "", limit: int = 500, run_id: int = 0,
+                ids: list[int] | None = None) -> list[dict]:
     """База ЛПР в виде таблицы: строка — человек, колонки — каналы.
 
     `run_id` выгружает ровно то, что человек видит на экране после прогона.
@@ -1647,11 +1958,11 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
     Строка сортируется по температуре: горячие наверху. Клиент открывает файл
     и сразу видит, с кого начинать, а не алфавитный список.
     """
-    companies = list_base_companies(limit=limit, query=query, run_id=run_id)
+    companies = list_base_companies(limit=limit, query=query, run_id=run_id, ids=ids)
     if not companies:
         return []
     with connect() as conn:
-        if run_id:
+        if run_id or ids:
             family = _company_family(conn, [c["id"] for c in companies])
         else:
             family = _key_family(
@@ -1687,7 +1998,9 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
 
     rows: list[dict] = []
     for company in companies:
-        card = family.get(company["id"] if run_id else company.get("base_key")) or {
+        card = family.get(
+            company["id"] if (run_id or ids) else company.get("base_key")
+        ) or {
             "people": [], "company_channels": [], "tier": {}, "checked_at": "", "label": "",
         }
         tier = card.get("tier") or {}
@@ -1708,13 +2021,23 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
             # Номер в файле остается машинным: выгрузку импортируют в CRM,
             # а «+7 353 239-91-66» там не разбирается. Человеческий вид
             # показывает таблица, она форматирует на своей стороне.
-            "company_phone": company_kinds.get("phone", ""),
+            "company_phone": (company_kinds.get("phone") or "").split(";")[0].strip(),
             "company_contacts": company_contacts,
             "status": card.get("label", ""),
             "checked_at": (card.get("checked_at") or "")[:10],
+            # Ссылка на публикацию, из которой взят повод. ТЗ требует, чтобы
+            # в выгрузке у каждой строки было чем подтвердить, откуда она.
+            "source_url": company.get("vacancy_url") or company.get("trigger_url") or "",
+            "trigger_type": TRIGGER_LABELS.get(company.get("trigger_type") or "", company.get("trigger_type") or ""),
+            "trigger_date": company.get("trigger_date") or "",
+            "activity": company.get("activity") or "",
+            "inn": company.get("inn") or "",
+            "ogrn": company.get("ogrn") or "",
+            "employees": company.get("employees") or "",
         }
 
         if not card["people"]:
+            only_phone = (company_kinds.get("phone") or "").split(";")[0].strip()
             rows.append({
                 **common,
                 "person": "",
@@ -1722,14 +2045,18 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
                 "role_class": "",
                 "score": "",
                 "verdict": "",
-                "phone": company_kinds.get("phone", ""),
-                "phone_owner": "компании" if company_kinds.get("phone") else "",
+                "phone": only_phone,
+                "phone_owner": phones.owner(only_phone, "company") if only_phone else "",
                 "telegram": company_kinds.get("telegram", ""),
+                "whatsapp": company_kinds.get("whatsapp", ""),
                 "email": company_kinds.get("email", ""),
                 "socials": socials_of(company_kinds),
                 "other_channels": "",
                 "evidence": "",
                 "note": "контакты компании, персональный ЛПР не найден",
+                "source_url": _source_of(card["company_channels"])
+                or common["source_url"]
+                or (f"https://{company['domain']}" if company.get("domain") else ""),
             })
             continue
 
@@ -1739,11 +2066,14 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
             # встает номер компании: без него строка не годится для звонка,
             # а именно за звонок клиент и платит. Чей номер, видно в соседней
             # колонке, поэтому общий номер не выдается за личный.
-            phone = kinds.get("phone", "")
-            phone_owner = "личный" if phone else ""
-            if not phone and company_kinds.get("phone"):
-                phone = company_kinds["phone"]
-                phone_owner = "компании"
+            #
+            # В колонку идет один номер, а не склейка через «;»: файл читает
+            # CRM, и «79161234567; 74951234567» там не разбирается ни во что.
+            phone = (kinds.get("phone") or "").split(";")[0].strip()
+            phone_owner = phones.owner(phone, "person") if phone else ""
+            if not phone:
+                phone = (company_kinds.get("phone") or "").split(";")[0].strip()
+                phone_owner = phones.owner(phone, "company") if phone else ""
             rows.append({
                 **common,
                 "person": person["full_name"],
@@ -1754,12 +2084,27 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
                 "phone": phone,
                 "phone_owner": phone_owner,
                 "telegram": kinds.get("telegram", ""),
+                "whatsapp": kinds.get("whatsapp", "") or company_kinds.get("whatsapp", ""),
                 "email": kinds.get("email", ""),
                 "socials": socials_of(kinds),
                 "other_channels": guessed_list(person["channels"]),
                 "evidence": "",
                 "note": person["reasons"] or "",
+                "source_url": _source_of(person["channels"])
+                or _source_of(card["company_channels"])
+                or common["source_url"]
+                or (f"https://{company['domain']}" if company.get("domain") else ""),
             })
+
+    # Строка без единого канала — не лид: звонить некуда. ТЗ прямо требует,
+    # чтобы в выгрузке у каждой строки был хотя бы один канал. Такие строки
+    # остаются в базе (человека нашли, канал ещё предстоит добрать), но в файл
+    # для обзвона не попадают.
+    rows = [
+        row for row in rows
+        if row.get("phone") or row.get("email") or row.get("telegram")
+        or row.get("socials") or row.get("company_contacts")
+    ]
 
     rows.sort(key=lambda row: (
         TIER_SORT.get(row.get("tier", ""), 9),
@@ -1767,6 +2112,8 @@ def export_rows(query: str = "", limit: int = 500, run_id: int = 0) -> list[dict
     ))
     return rows
 
+
+TRIGGER_LABELS = {"hh": "вакансия", "tender": "закупка", "news": "новость"}
 
 EXPORT_COLUMNS = [
     ("tier", "Потенциал"),
@@ -1782,6 +2129,7 @@ EXPORT_COLUMNS = [
     ("phone", "Телефон"),
     ("phone_owner", "Чей номер"),
     ("telegram", "Telegram"),
+    ("whatsapp", "WhatsApp"),
     ("email", "Email"),
     ("socials", "Соцсети"),
     ("other_channels", "Каналы-гипотезы"),
@@ -1790,6 +2138,13 @@ EXPORT_COLUMNS = [
     ("status", "Метка"),
     ("checked_at", "Проверено"),
     ("note", "Основание"),
+    ("source_url", "Источник"),
+    ("trigger_type", "Повод"),
+    ("trigger_date", "Дата повода"),
+    ("activity", "Активность"),
+    ("inn", "ИНН"),
+    ("ogrn", "ОГРН"),
+    ("employees", "Численность"),
 ]
 
 # Порядок в выгрузке: клиент открывает файл и начинает сверху.

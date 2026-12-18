@@ -1,0 +1,151 @@
+"""Новости как повод: свежие публикации о компании через Firecrawl Search.
+
+Повод — это событие, из-за которого звонок уместен. Закупка и вакансия уже
+есть; третий источник по ТЗ — новости: переезд, новый филиал, смена
+поставщика, запуск производства.
+
+Поиск идёт через Firecrawl (ключ FIRECRAWL_API_KEY или keyless-лимит).
+Агрегаторы (реестры, вакансии, объявления) отбрасываются: это не новости.
+Дата берётся из сниппета, если она там есть; без даты новость всё равно
+годится как повод, просто помечается без даты.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import date
+
+from . import firecrawl
+
+log = logging.getLogger(__name__)
+
+# Что не новость: реестры, вакансии, объявления, соцсети, маркетплейсы.
+# СМИ (Коммерсант, РБК, Forbes) сюда НЕ входят — они и есть источники новостей.
+NOT_NEWS = {
+    "rusprofile.ru", "list-org.com", "audit-it.ru", "zachestnyibiznes.ru", "spark-interfax.ru",
+    "kontur.ru", "nalog.ru", "egrul.nalog.ru", "sbis.ru", "banki.ru", "rbc.ru",
+    "checko.ru", "saby.ru", "companium.ru", "olan.ru", "credinform.ru", "moedelo.org",
+    "klerk.ru", "vbr.ru", "1cont.ru", "injust.ru", "synapsenet.ru", "seldon.ru",
+    "avito.ru", "ozon.ru", "wildberries.ru", "tiu.ru", "pulscen.ru", "satu.ru",
+    "blizko.ru", "orgpage.ru", "zoon.ru", "2gis.ru", "yell.ru", "flamp.ru",
+    "cataloxy.ru", "spr.ru", "tomato.ru",
+    "hh.ru", "rabota.ru", "superjob.ru", "zarplata.ru", "gorodrabot.ru", "trud.com",
+    "zakupki.gov.ru", "roseltorg.ru", "sberbank-ast.ru", "rts-tender.ru", "etp-ets.ru",
+    "b2b-center.ru", "fabrikant.ru",
+    "vk.com", "ok.ru", "t.me", "telegram.me", "youtube.com", "rutube.ru", "dzen.ru",
+    "wikipedia.org", "yandex.ru", "google.com", "mail.ru", "rambler.ru", "bing.com",
+    "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com",
+}
+
+MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
+    "июля": 7, "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+
+LEGAL_FORMS = {"ооо", "оао", "зао", "пао", "ао", "ип", "нко", "гуп", "муп", "фгуп", "нао"}
+
+
+def _tokens(name: str) -> list[str]:
+    words = re.findall(r"[a-zа-я0-9]+", (name or "").lower())
+    return [w for w in words if w not in LEGAL_FORMS and len(w) >= 3]
+
+
+# Пути, по которым видно, что это статья, а не главная страница или карточка.
+NEWS_PATH_MARKERS = ("/news", "/novosti", "/article", "/press", "/media", "/stati", "/blog")
+
+
+def is_news_url(url: str) -> bool:
+    tail = (url.split("//", 1)[-1] if "//" in url else url).lower()
+    return any(marker in tail for marker in NEWS_PATH_MARKERS)
+
+
+# Магазины и блоги — не новости о компании (например, обзор товара).
+BAD_HOST_PARTS = ("shop", "store", "blog", "market", "sale")
+
+
+def is_news_source(url: str) -> bool:
+    host = (url.split("//", 1)[-1].split("/", 1)[0] or "").lower()
+    if any(part in host for part in BAD_HOST_PARTS):
+        return False
+    return not any(host == agg or host.endswith("." + agg) for agg in NOT_NEWS)
+
+
+def parse_date(text: str) -> str:
+    """Найти дату в тексте: «12 декабря 2026», «12.12.2026», «2026-12-12»."""
+    text = text or ""
+    m = re.search(r"\b(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+(\d{4})", text.lower())
+    if m:
+        return f"{m.group(3)}-{MONTHS[m.group(2)]:02d}-{int(m.group(1)):02d}"
+    m = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b", text)
+    if m:
+        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+    m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", text)
+    if m:
+        return m.group(0)
+    return ""
+
+
+# Заголовки-реестры и карточки компаний — это не новости.
+_REGISTRY_RE = re.compile(
+    r"(огрн|инн\b|реквизиты|егрюл|карточка компании|профиль компании|—\s*москва\s*—|"
+    r"все новости с тегом|новости с тегом)",
+    re.IGNORECASE,
+)
+
+
+def _is_own_site(url: str, domain: str) -> bool:
+    if not domain:
+        return False
+    host = (url.split("//", 1)[-1].split("/", 1)[0] or "").lower()
+    dom = domain.lower().strip().replace("www.", "")
+    return host == dom or host.endswith("." + dom) or dom in host
+
+
+def find_news(
+    name: str,
+    inn: str = "",
+    domain: str = "",
+    searcher=None,
+    today: date | None = None,
+    limit: int = 6,
+    max_age_days: int = 365,
+) -> dict | None:
+    """Найти свежую новость о компании. {title, url, date} или None."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    searcher = searcher or firecrawl.search
+    tokens = _tokens(name)
+
+    for query in (f'"{name}" новости', f'"{name}" {inn}'.strip()):
+        try:
+            hits = searcher(query, limit=limit) or []
+        except Exception as exc:  # noqa: BLE001 — поиск может упасть
+            log.warning("поиск новостей «%s»: %s", query[:50], exc)
+            continue
+        for hit in hits:
+            url = (hit.get("url") or "").strip()
+            title = (hit.get("title") or "").strip()
+            desc = (hit.get("description") or "").strip()
+            if not url or not title:
+                continue
+            if not is_news_source(url) or not is_news_url(url) or _is_own_site(url, domain):
+                continue
+            if _REGISTRY_RE.search(title) or "/tag/" in url or "/tags/" in url:
+                continue
+            # Название компании должно быть в заголовке, а не только в сниппете:
+            # иначе под «новость» попадает случайное упоминание.
+            title_l = title.lower()
+            if tokens and not all(t in title_l for t in tokens):
+                continue
+            published = str(hit.get("publishedDate") or hit.get("date") or "")
+            when = parse_date(published) or parse_date(title + " " + desc)
+            if when and today:
+                try:
+                    age = (today - date.fromisoformat(when)).days
+                    if age < 0 or age > max_age_days:
+                        continue
+                except ValueError:
+                    pass
+            return {"title": title[:200], "url": url, "date": when}
+    return None

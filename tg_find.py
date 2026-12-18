@@ -22,6 +22,18 @@ sys.path.insert(0, str(BASE))
 
 from leadgen import telegram_userbot  # noqa: E402
 
+# Лимиты Telegram живут рядом с сессией, а не в конфиге приложения: считать
+# запросы должен тот, кто их делает. Файл необязателен — без него остаются
+# встроенные, осторожные значения.
+_LIMITS_PATH = Path(__file__).resolve().parent / "tg_limits.json"
+if _LIMITS_PATH.exists():
+    try:
+        from leadgen import tg_throttle
+
+        tg_throttle.configure(json.loads(_LIMITS_PATH.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001 — битый файл не должен ронять поиск
+        pass
+
 
 def main() -> int:
     raw = sys.stdin.read().strip()

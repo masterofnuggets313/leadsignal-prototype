@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from . import phones
+
 TIER_ORDER = {"hot": 0, "warm": 1, "cold": 2, "empty": 3}
 
 TIER_LABELS = {
@@ -31,7 +33,8 @@ TIER_HINTS = {
 # был подтвержден. Клиент должен видеть это одной строкой, а не выяснять по
 # пустой ячейке в выгрузке.
 PHONE_HINTS = {
-    "личный": "звонить: номер относится к человеку",
+    "личный": "звонить: мобильный номер относится к человеку",
+    "рабочий": "звонить в отдел и просить этого человека по имени",
     "компании": "звонить в компанию и просить этого человека по имени",
     "": "телефона нет: сначала добрать номер, иначе лид не готов",
 }
@@ -43,6 +46,32 @@ _PERSONAL_KINDS = {"telegram", "phone", "email", "whatsapp"}
 
 def _person_channel_dicts(person: dict) -> list[dict]:
     return [c for c in (person.get("channels") or []) if c.get("kind")]
+
+
+def _phone_owner(people: list[dict], company_channels: list[dict]) -> str:
+    """Чей номер попадёт в карточку. Значение решает `phones.owner`.
+
+    Порядок обхода: сначала мобильные человека, потом рабочие, и только потом
+    номер компании. Если у человека два номера — мобильный и городской —
+    карточка должна показать мобильный, даже если городской записан первым.
+    """
+    fallback = ""
+    for person in people:
+        for channel in _person_channel_dicts(person):
+            if channel.get("kind") != "phone":
+                continue
+            if channel.get("status") == "rejected" or channel.get("guessed"):
+                continue
+            kind = phones.owner(channel.get("value") or "", "person")
+            if kind == phones.OWNER_PERSONAL:
+                return kind
+            fallback = fallback or kind
+    if fallback:
+        return fallback
+    for channel in company_channels:
+        if channel.get("kind") == "phone" and channel.get("status") != "rejected":
+            return phones.owner(channel.get("value") or "", "company")
+    return ""
 
 
 def classify(people: list[dict], company_channels: list[dict],
@@ -59,6 +88,10 @@ def classify(people: list[dict], company_channels: list[dict],
     personal_verified = 0
     personal_usable = 0
     kinds: set[str] = set()
+    # Типы каналов, у которых есть подтверждение. Нужны отдельно от общего
+    # счётчика: ТЗ требует фильтр «статус проверки отдельно по почте и по
+    # телефону», а «подтверждён лично канал» и «какой именно» — разные вещи.
+    verified_kinds: set[str] = set()
     decision_maker = False
 
     for person in people:
@@ -71,14 +104,20 @@ def classify(people: list[dict], company_channels: list[dict],
             if kind not in _PERSONAL_KINDS:
                 continue
             strong_phone = kind == "phone" and int(channel.get("strength") or 0) >= 2
+            # Мобильный — это канал к человеку. Городской рядом с ФИО — канал
+            # в отдел, где ещё надо попросить человека. Для «горячего» годится
+            # только первое: обещать личный канал там, где стоит приёмная,
+            # значит получить первый же звонок не тому и потерять доверие.
+            mobile_phone = kind == "phone" and phones.is_mobile(channel.get("value") or "")
             if channel.get("guessed") and not strong_phone:
                 # Гипотеза по шаблону — не канал связи, а обещание его найти.
                 # Считать её поводом для «тёплого» значит продавать воздух.
                 continue
             kinds.add(kind)
             personal_usable += 1
-            if channel.get("status") == "verified" or strong_phone:
+            if channel.get("status") == "verified" or (strong_phone and mobile_phone):
                 personal_verified += 1
+                verified_kinds.add(kind)
 
     company_verified = sum(
         1 for c in company_channels if c.get("status") == "verified"
@@ -86,27 +125,13 @@ def classify(people: list[dict], company_channels: list[dict],
     for channel in company_channels:
         if channel.get("status") != "rejected":
             kinds.add(channel.get("kind") or "")
+        if channel.get("status") == "verified":
+            verified_kinds.add(channel.get("kind") or "")
 
-    # Чей номер. Личный важнее: звонок сразу человеку, без разговора с
-    # reception. Отклонённые и гипотезы не считаются, иначе «номер есть»
-    # будет означать «номер, которого нет».
-    phone_owner = ""
-    for person in people:
-        for channel in _person_channel_dicts(person):
-            if (
-                channel.get("kind") == "phone"
-                and channel.get("status") != "rejected"
-                and not channel.get("guessed")
-            ):
-                phone_owner = "личный"
-                break
-        if phone_owner:
-            break
-    if not phone_owner:
-        for channel in company_channels:
-            if channel.get("kind") == "phone" and channel.get("status") != "rejected":
-                phone_owner = "компании"
-                break
+    # Чей номер. Мобильный важнее городского: звонок сразу человеку, без
+    # разговора с reception. Отклонённые и гипотезы не считаются, иначе «номер
+    # есть» будет означать «номер, которого нет».
+    phone_owner = _phone_owner(people, company_channels)
 
     has_person = bool(people)
     if personal_verified:
@@ -135,7 +160,10 @@ def classify(people: list[dict], company_channels: list[dict],
     # поднимает приоритет выше, чем любая почта, и отдельной строкой.
     if phone_owner == "личный":
         priority += 20
-        reasons.append("есть личный номер: можно звонить человеку")
+        reasons.append("есть личный мобильный: можно звонить человеку")
+    elif phone_owner == "рабочий":
+        priority += 15
+        reasons.append("есть рабочий номер отдела: дозвон через отдел")
     elif phone_owner == "компании":
         priority += 15
         reasons.append("есть номер компании: вход через reception")
@@ -177,6 +205,7 @@ def classify(people: list[dict], company_channels: list[dict],
             # Какие именно типы есть — по этому списку работает фильтр
             # «только телефоны» / «только мессенджеры».
             "kinds": sorted(k for k in kinds if k),
+            "verified_kinds": sorted(k for k in verified_kinds if k),
         },
     }
 

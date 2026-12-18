@@ -35,7 +35,7 @@ USER_AGENT = (
 )
 
 # Порядок важен для выбора «лучшего» канала: сначала то, что реально читают.
-NETWORK_ORDER = ["telegram", "email", "github", "vk", "habr", "tenchat", "linkedin", "x", "ok", "dzen"]
+NETWORK_ORDER = ["telegram", "email", "github", "vk", "habr", "tenchat", "linkedin", "x", "ok", "dzen", "max", "whatsapp"]
 
 # Пути, которые встречаются у всех сетей и профилями не являются.
 # `vk.com/js` нашёлся в разметке Stockmann как обычная ссылка на скрипт.
@@ -74,6 +74,12 @@ _URL_RULES = [
     ("x", re.compile(r"(?<![A-Za-z0-9-])(?:https?://)?(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{2,15})(?![A-Za-z0-9_])", re.I)),
     ("ok", re.compile(r"(?<![A-Za-z0-9-])(?:https?://)?(?:www\.)?ok\.ru/([A-Za-z0-9_.-]{2,60})(?![A-Za-z0-9_.-])", re.I)),
     ("dzen", re.compile(r"(?<![A-Za-z0-9-])(?:https?://)?(?:www\.)?dzen\.ru/(?:id/)?([A-Za-z0-9_.-]{2,60})(?![A-Za-z0-9_.-])", re.I)),
+    # MAX — мессенджер, куда уходят из Telegram. Ссылки вида max.ru/<логин>
+    # или max.ru/u/<id>; проверять существование публично нечем, поэтому
+    # берём как есть, без отметки «подтверждён».
+    ("max", re.compile(r"(?<![A-Za-z0-9-])(?:https?://)?(?:www\.)?max\.ru/(?:u/)?([A-Za-z0-9_.-]{2,64})(?![A-Za-z0-9_.-])", re.I)),
+    # WhatsApp: wa.me/<номер> или api.whatsapp.com/send?phone=<номер>.
+    ("whatsapp", re.compile(r"(?<![A-Za-z0-9-])(?:https?://)?(?:www\.)?wa\.me/(\d{10,15})", re.I)),
 ]
 
 # Что умеем проверять точно.
@@ -85,6 +91,8 @@ _NO_CHECK_REASON = {
     "x": "X требует авторизации",
     "ok": "OK.ru не различает профиль и заглушку",
     "dzen": "Дзен не различает профиль и заглушку",
+    "max": "MAX не даёт проверить существование профиля",
+    "whatsapp": "WhatsApp не подтверждает, что номер зарегистрирован",
 }
 
 
