@@ -41,6 +41,7 @@ sources:
   site_search: true    # искать сайт компании поиском (Firecrawl), если его нет в карточке
   news: true           # новости как повод (Firecrawl Search)
   activity: true       # hh-маркер активности: сводка «что происходит в компании»
+  reverse_lookup: true # обратный поиск по исходным контактам: телефон→Telegram, почта→ФИО
   userbot: true        # поиск личного Telegram по ФИО (нужна сессия Telethon)
   # Проверка мобильных номеров в WhatsApp через веб-клиент на golubot
   # (WHATSAPP_REMOTE_CMD). Идёт в конце прогона пачкой, с кэшем.

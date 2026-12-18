@@ -120,6 +120,44 @@ def _source_channels(signal) -> list:
     return out
 
 
+
+def _reverse_lookup(resolution, signal) -> None:
+    """Обратный поиск по исходным контактам: телефон → Telegram, почта → ФИО.
+
+    Только для человека, найденного в компании. Результат — гипотеза
+    (guessed=True), а не подтверждённый канал: тёзки и совпадения бывают.
+    """
+    person = getattr(resolution, "person", None)
+    if person is None:
+        return
+    from leadgen import reverse
+    from leadgen.models import Channel
+
+    for email in getattr(signal, "emails", []) or []:
+        if reverse.email_owner(email, [person.full_name]):
+            person.channels.append(Channel(
+                kind="email", value=email, source_kind="reverse_email", source_url="",
+                is_valid=True, guessed=True, strength=1,
+                check_note="почта из базы: локальная часть совпадает с ФИО (вероятно)",
+            ))
+
+    phones = [p for p in (getattr(signal, "phones", []) or []) if p][:3]
+    if not phones:
+        return
+    found = reverse.lookup_phones(phones)
+    for number, info in (found or {}).items():
+        title = (info or {}).get("title") or ""
+        if not title or not reverse.name_matches(person.full_name, title):
+            continue
+        username = (info or {}).get("username") or ""
+        person.channels.append(Channel(
+            kind="telegram", value=("@" + username) if username else title,
+            source_kind="reverse_phone", source_url="",
+            is_valid=True, guessed=True, strength=2,
+            check_note="номер из базы → аккаунт Telegram; ФИО совпало (вероятно)",
+        ))
+
+
 def _enrich_news(run_id: int, cfg: dict) -> int:
     """Новости как повод: свежие публикации о компании (Firecrawl Search).
 
@@ -800,6 +838,8 @@ def collect(
                 saved_total += 1
                 if people:
                     resolution = build_resolution(company, people, cfg)
+                    if (cfg.get("sources") or {}).get("reverse_lookup", True):
+                        _reverse_lookup(resolution, signal)
                     apply_to_resolution(resolution, get_verdicts(), cfg)
                     for person in [p for p in (resolution.person,) if p is not None]:
                         add_person(company_id, person, resolution)
@@ -866,6 +906,8 @@ def collect(
             source_channels = _source_channels(signal)
             if source_channels:
                 resolution.company_channels = list(resolution.company_channels or []) + source_channels
+                if (cfg.get("sources") or {}).get("reverse_lookup", True):
+                    _reverse_lookup(resolution, signal)
             company_id = add_company(
                 run_id,
                 signal,
