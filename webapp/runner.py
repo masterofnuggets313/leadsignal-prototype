@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 import traceback
 from datetime import date
 from pathlib import Path
@@ -52,14 +53,19 @@ from store import (  # noqa: E402
     add_company,
     add_person,
     apply_verdicts_to_company,
+    cancel_run_jobs,
     clone_company,
     connect,
     count_base_companies,
+    create_job,
     create_run,
     find_reusable,
+    finish_job,
     finish_run,
     get_verdicts,
     list_base_companies,
+    run_cancelled,
+    start_job,
 )
 
 log = logging.getLogger(__name__)
@@ -756,7 +762,19 @@ def collect(
         # обещание, которого нет.
         phones_total = 0
 
+        # Каждая компания — отдельное задание очереди: видно, что в работе,
+        # что упало, сколько попыток и с какой ошибкой.
+        job_ids: list[int] = []
+        for signal, profile in picked:
+            job_ids.append(create_job(run_id, getattr(signal, "company", "") or getattr(profile, "name", "")))
+
         for index, (signal, profile) in enumerate(picked, start=1):
+            if run_cancelled(run_id):
+                cancel_run_jobs(run_id)
+                finish_run(run_id, "cancelled", f"остановлен пользователем на {index}/{len(picked)}")
+                return
+            job_id = job_ids[index - 1]
+            start_job(job_id)
             progress(
                 run_id,
                 f"[{index}/{len(picked)}] {signal.company}: профиль и резолв…",
@@ -844,6 +862,7 @@ def collect(
                     for person in [p for p in (resolution.person,) if p is not None]:
                         add_person(company_id, person, resolution)
                     people_total += 1
+                finish_job(job_id, "done")
                 continue
 
             company = Company(
@@ -871,11 +890,21 @@ def collect(
                         f"[{index}/{len(picked)}] {signal.company}: из базы, "
                         f"проверено {known['age_text']}",
                     )
+                    finish_job(job_id, "done")
                     continue
 
-            try:
-                resolution = pipeline.process(company)
-            except Exception as exc:  # noqa: BLE001 — одна компания не должна ронять прогон
+            resolution = None
+            last_error: Exception | None = None
+            for attempt in range(1, 3):
+                try:
+                    resolution = pipeline.process(company)
+                    break
+                except Exception as exc:  # noqa: BLE001 — одна компания не должна ронять прогон
+                    last_error = exc
+                    log.warning("сбой пайплайна на %s (попытка %d): %s", company.name, attempt, exc)
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)  # экспоненциальный backoff
+            if resolution is None:
                 log.exception("сбой пайплайна на %s", company.name)
                 # Сбой должен быть виден в карточке, а не выглядеть как
                 # «контактов нет»: иначе пустая строка врёт о причине.
@@ -883,8 +912,9 @@ def collect(
                     run_id,
                     signal,
                     profile,
-                    egrul_note=f"сбой пайплайна: {type(exc).__name__}: {str(exc)[:180]}",
+                    egrul_note=f"сбой пайплайна: {type(last_error).__name__}: {str(last_error)[:180]}",
                 )
+                finish_job(job_id, "error", f"{type(last_error).__name__}: {str(last_error)[:180]}")
                 continue
 
             fresh_total += 1
@@ -921,6 +951,7 @@ def collect(
             for person in people:
                 add_person(company_id, person, resolution)
             people_total += len(people)
+            finish_job(job_id, "done")
 
         # Итог прогона должен говорить, откуда взялись контакты: иначе
         # «быстро» и «пусто» выглядят одинаково. Для реестра отдельная строка:

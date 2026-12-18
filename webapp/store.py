@@ -2531,3 +2531,54 @@ def finish_job(job_id: int, stage: str = "done", error: str = "", step: str = ""
             " finished_at = datetime('now') WHERE id = ?",
             (stage, error or "", step, step, int(job_id)),
         )
+
+
+def start_job(job_id: int, worker: str = "") -> None:
+    """Отметить задание взятым в работу (попытка +1)."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET stage = 'running', attempts = attempts + 1,"
+            " started_at = datetime('now'), worker = ? WHERE id = ?",
+            (worker or "", int(job_id)),
+        )
+
+
+def recover_jobs() -> int:
+    """Задания, зависшие в running после перезапуска процесса.
+
+    В свежем процессе идти они не могут: возвращаем в pending, пока есть
+    попытки, иначе помечаем ошибкой — бесконечных повторов не будет.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE jobs SET stage = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'error' END,"
+            " error = CASE WHEN attempts < max_attempts THEN error ELSE 'прервано перезапуском' END,"
+            " worker = '' WHERE stage = 'running'"
+        )
+        return cur.rowcount
+
+
+def cancel_run_jobs(run_id: int) -> None:
+    """Отменить незавершённые задания прогона."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET stage = 'cancelled', finished_at = datetime('now')"
+            " WHERE run_id = ? AND stage IN ('pending', 'running')",
+            (int(run_id),),
+        )
+
+
+def run_cancelled(run_id: int) -> bool:
+    """Пользователь нажал «остановить» — прогон помечен cancelled."""
+    with connect() as conn:
+        row = conn.execute("SELECT status FROM runs WHERE id = ?", (int(run_id),)).fetchone()
+    return bool(row) and row["status"] == "cancelled"
+
+
+def job_stats(run_id: int) -> dict:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT stage, COUNT(*) AS n FROM jobs WHERE run_id = ? GROUP BY stage",
+            (int(run_id),),
+        ).fetchall()
+    return {row["stage"]: row["n"] for row in rows}

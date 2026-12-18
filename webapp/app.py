@@ -221,6 +221,7 @@ def import_report(import_id: int) -> FileResponse:
 def _startup() -> None:
     store.init_db()
     store.seed_sources()
+    store.recover_jobs()
     auth.init()
     # Прогон, переживший падение процесса, навсегда остается в running, и
     # интерфейс опрашивает его бесконечно. В свежем процессе идти нечему.
@@ -383,6 +384,27 @@ def get_run(run_id: int) -> dict:
     if not run:
         raise HTTPException(404, "прогон не найден")
     return {"run": run, "stats": store.stats(run_id)}
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_run(run_id: int) -> dict:
+    """Остановить прогон: цикл проверит флаг на следующей компании."""
+    run = store.get_run(run_id)
+    if not run:
+        raise HTTPException(404, "прогон не найден")
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE runs SET status = 'cancelled' WHERE id = ? AND status = 'running'",
+            (int(run_id),),
+        )
+    store.cancel_run_jobs(run_id)
+    return {"ok": True, "run_id": run_id}
+
+
+@app.get("/api/runs/{run_id}/jobs")
+def run_jobs(run_id: int) -> dict:
+    """Задания обработки прогона: статусы, попытки, ошибки."""
+    return {"stats": store.job_stats(run_id), "jobs": store.list_jobs(run_id, limit=500)}
 
 
 @app.get("/api/runs/{run_id}/leads")
