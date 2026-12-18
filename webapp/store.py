@@ -311,6 +311,17 @@ CREATE TABLE IF NOT EXISTS sources (
     updated_at TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    email      TEXT DEFAULT '',
+    action     TEXT NOT NULL,
+    entity     TEXT DEFAULT '',
+    entity_id  INTEGER,
+    detail     TEXT DEFAULT '',
+    created_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_email ON audit_log(email, id DESC);
+
 CREATE TABLE IF NOT EXISTS news_publications (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     company_id   INTEGER NOT NULL REFERENCES companies(id),
@@ -2822,4 +2833,27 @@ def list_news_publications(company_id: int) -> list[dict]:
             "SELECT * FROM news_publications WHERE company_id = ? ORDER BY published_at DESC, id DESC",
             (int(company_id),),
         ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def log_action(email: str, action: str, entity: str = "", entity_id: int | None = None,
+               detail: str = "") -> None:
+    """Записать действие пользователя (например, выгрузку базы)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO audit_log (email, action, entity, entity_id, detail, created_at)"
+            " VALUES (?,?,?,?,?,datetime('now'))",
+            (email or "", action, entity or "", entity_id, (detail or "")[:500]),
+        )
+
+
+def list_audit(email: str = "", limit: int = 100) -> list[dict]:
+    with connect() as conn:
+        if email:
+            rows = conn.execute(
+                "SELECT * FROM audit_log WHERE email = ? ORDER BY id DESC LIMIT ?",
+                (email, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(row) for row in rows]

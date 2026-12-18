@@ -192,6 +192,8 @@ async def import_run(request: Request, file: UploadFile = File(...), mapping: st
         rows=result["rows"], loaded=result["loaded"], duplicates=result["duplicates"],
         errors=result["errors"], report_file=report_target.name, owner=_email(request),
     )
+    _audit(request, "import.run", "import", import_id,
+           f"{file.filename or ''}: rows={result['rows']}, loaded={result['loaded']}")
     return {
         "id": import_id, "file": target.name, "rows": result["rows"],
         "loaded": result["loaded"], "duplicates": result["duplicates"],
@@ -214,6 +216,7 @@ def import_report(import_id: int, request: Request) -> FileResponse:
     path = UPLOAD_DIR / name
     if not name or not path.exists():
         raise HTTPException(404, "отчёт не найден")
+    _audit(request, "import.report", "import", import_id)
     return FileResponse(path, media_type="text/csv", filename=f"import-{import_id}-errors.csv")
 
 
@@ -236,6 +239,11 @@ OPEN_PATHS = ("/login", "/api/health", "/favicon.ico")
 def _email(request: Request) -> str:
     """Почта текущего пользователя — её ставит middleware после проверки куки."""
     return getattr(request.state, "email", "") or ""
+
+
+def _audit(request: Request, action: str, entity: str = "", entity_id=None,
+           detail: str = "") -> None:
+    store.log_action(_email(request), action, entity, entity_id, detail)
 
 
 
@@ -407,6 +415,7 @@ def cancel_run(run_id: int, request: Request) -> dict:
             (int(run_id),),
         )
     store.cancel_run_jobs(run_id)
+    _audit(request, "run.cancel", "run", run_id)
     return {"ok": True, "run_id": run_id}
 
 
@@ -425,6 +434,12 @@ def leads(run_id: int, request: Request) -> list[dict]:
     rows = store.list_leads(run_id)
     index = _notice_index()
     return [_attach_notice(row, index) for row in rows]
+
+
+@app.get("/api/audit")
+def audit(request: Request, limit: int = 100) -> list[dict]:
+    """История действий текущего пользователя."""
+    return store.list_audit(_email(request), min(max(limit, 1), 500))
 
 
 @app.get("/api/sources")
@@ -536,6 +551,7 @@ def start_run(payload: RunRequest, request: Request) -> dict:
         # 409, а не 500: это не сбой, а занятость. Клиент должен увидеть
         # причину, а не «внутренняя ошибка сервера».
         raise HTTPException(409, str(exc)) from exc
+    _audit(request, "run.start", "run", run_id, f"{payload.source}: {payload.query[:80]}")
     return {"run_id": run_id}
 
 
@@ -557,6 +573,7 @@ def lead(company_id: int, request: Request) -> dict:
     data = store.get_lead(company_id)
     if not data:
         raise HTTPException(404, "компания не найдена")
+    _audit(request, "lead.view", "company", company_id)
     return _attach_notice(data, _notice_index())
 
 
@@ -654,6 +671,7 @@ def export_base(request: Request, query: str = "", limit: int = 500, format: str
             },
         }
 
+    _audit(request, "export.csv", "run" if run_id else "base", run_id or 0, f"query={query[:80]}, rows={len(rows)}")
     buffer = io.StringIO()
     # BOM нужен Excel: без него кириллица открывается кракозябрами.
     buffer.write("\ufeff")
@@ -679,6 +697,7 @@ def export_xlsx_base(request: Request, query: str = "", limit: int = 500, run_id
     доказательства, источники, ошибки обработки."""
     limit = max(1, min(limit, 5000))
     content = store.export_xlsx(query=query, limit=limit, run_id=run_id, owner=_email(request))
+    _audit(request, "export.xlsx", "run" if run_id else "base", run_id or 0, f"query={query[:80]}")
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -691,6 +710,7 @@ def export_selected_xlsx(payload: ExportSelected, request: Request) -> Response:
     """XLSX ровно по выбранным на экране строкам."""
     ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
     content = store.export_xlsx(ids=ids, limit=max(len(ids), 1), owner=_email(request)) if ids else store.export_xlsx(limit=1)
+    _audit(request, "export.selected.xlsx", "base", len(ids), f"ids={len(ids)}")
     return Response(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -709,6 +729,7 @@ def export_selected(payload: ExportSelected, request: Request) -> Response:
     """
     ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
     rows = store.export_rows(ids=ids, limit=max(len(ids), 1), owner=_email(request)) if ids else []
+    _audit(request, "export.selected.csv", "base", len(ids), f"ids={len(ids)}, rows={len(rows)}")
 
     buffer = io.StringIO()
     buffer.write("\ufeff")
