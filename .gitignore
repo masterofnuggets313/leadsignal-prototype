@@ -75,3 +75,6 @@ _sbis.html
 *.bak*
 *.sqlite3.bak*
 data/tenders*.json
+
+# Загруженные базы клиентов — персональные данные
+data/uploads/

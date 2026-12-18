@@ -40,23 +40,23 @@ def main() -> int:
     # 2. Агрегаторы — не новости.
     truthy(not news.is_news_source("https://www.rusprofile.ru/id/1015538"), "rusprofile — не новость")
     truthy(not news.is_news_source("https://checko.ru/company/x"), "checko — не новость")
-    truthy(news.is_news_source("https://www.kommersant.ru/news/123"), "Коммерсант — новость")
+    truthy(news.is_news_source("https://www.kommersant.ru/doc/123"), "Коммерсант — новость")
 
     # 3. find_news: агрегатор отброшен, новость с названием взята.
     def searcher(query, limit=5):
         return [
             {"url": "https://www.rusprofile.ru/id/1", "title": "СТРОЙ-ДОС — реквизиты", "description": "ИНН"},
-            {"url": "https://www.kommersant.ru/news/123", "title": "СТРОЙ-ДОС открыла новый филиал", "description": "12 декабря 2026"},
+            {"url": "https://www.kommersant.ru/doc/123", "title": "СТРОЙ-ДОС открыла новый филиал", "description": "12 декабря 2026"},
         ]
 
     found = news.find_news("СТРОЙ-ДОС", "", searcher=searcher)
     truthy(found is not None, "новость найдена")
-    eq(found["url"], "https://www.kommersant.ru/news/123", "выбрана новость, а не агрегатор")
+    eq(found["url"], "https://www.kommersant.ru/doc/123", "выбрана новость, а не агрегатор")
     eq(found["date"], "2026-12-12", "дата новости разобрана")
 
     # 4. Новость про другую компанию не подходит.
     def other(query, limit=5):
-        return [{"url": "https://www.kommersant.ru/news/9", "title": "Другая компания открыла офис", "description": "новости"}]
+        return [{"url": "https://www.kommersant.ru/doc/9", "title": "Другая компания открыла офис", "description": "новости"}]
 
     eq(news.find_news("СТРОЙ-ДОС", "", searcher=other), None, "чужая новость не подходит")
 

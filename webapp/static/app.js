@@ -204,27 +204,113 @@
     });
   }
 
+  let pendingImportFile = null;
+
   async function uploadFile(file) {
     if (!file) return;
     const status = $('fileStatus');
     status.className = 'file-status';
-    status.textContent = 'Загружаю…';
+    status.textContent = 'Читаю файл…';
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await fetch('/api/list/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
+      const res = await fetch('/api/import/preview', { method: 'POST', body: fd, credentials: 'same-origin' });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'ошибка загрузки');
-      state.listFile = data.file;
-      status.textContent = '✓ ' + file.name + ' — ' + data.rows + ' ' + plural(data.rows, 'компания', 'компании', 'компаний');
-      // источник автоматически переключаем на список
-      const chips = $('sourceChips');
-      chips.querySelectorAll('.chip-btn').forEach((b) => b.classList.toggle('active', b.dataset.source === 'list'));
-      state.source = 'list';
+      if (!res.ok) throw new Error(data.detail || 'ошибка чтения файла');
+      pendingImportFile = file;
+      status.textContent = '✓ ' + file.name + ' — ' + data.rows + ' ' + plural(data.rows, 'строка', 'строки', 'строк') + ', колонок: ' + data.columns.length;
+      openImportModal(data);
     } catch (err) {
       status.className = 'file-status err';
       status.textContent = '✕ ' + err.message;
       state.listFile = '';
+    }
+  }
+
+  function openImportModal(data) {
+    const modal = $('modal');
+    const body = $('modalBody');
+    const fields = data.fields || {};
+    const cols = data.columns || [];
+    const mapping = data.mapping || {};
+    const fieldKeys = Object.keys(fields).sort((a, b) => (a === 'name' ? -1 : b === 'name' ? 1 : 0));
+
+    let mapHtml = '<div class="import-map">';
+    fieldKeys.forEach((f) => {
+      const opts = ['<option value="">— не выбрано —</option>'].concat(
+        cols.map((c) => '<option value="' + esc(c) + '"' + (mapping[f] === c ? ' selected' : '') + '>' + esc(c) + '</option>')
+      ).join('');
+      mapHtml += '<label class="import-field' + (f === 'name' ? ' req' : '') + '">'
+        + '<span>' + esc(fields[f]) + (f === 'name' ? ' *' : '') + '</span>'
+        + '<select data-field="' + esc(f) + '">' + opts + '</select></label>';
+    });
+    mapHtml += '</div>';
+
+    const previewCols = cols.slice(0, 8);
+    const prevHtml = '<div class="import-preview"><table><thead><tr>'
+      + previewCols.map((c) => '<th>' + esc(c) + '</th>').join('')
+      + '</tr></thead><tbody>'
+      + (data.preview || []).map((row) => '<tr>' + previewCols.map((c) => '<td>' + esc(String(row[c] || '').slice(0, 40)) + '</td>').join('') + '</tr>').join('')
+      + '</tbody></table></div>';
+
+    body.innerHTML = ''
+      + '<button type="button" class="modal-close" aria-label="Закрыть">×</button>'
+      + '<div class="sec-label">Импорт базы</div>'
+      + '<div class="import-head">' + esc(pendingImportFile ? pendingImportFile.name : '') + ' · строк: ' + esc(data.rows) + ' · формат: ' + esc(data.format) + '</div>'
+      + '<div class="sec-label" style="margin-top:18px">Сопоставление колонок</div>'
+      + mapHtml
+      + '<div class="sec-label" style="margin-top:18px">Предпросмотр (первые 5 строк)</div>'
+      + prevHtml
+      + '<div class="import-actions"><button type="button" class="btn-primary" id="importRunBtn">Импортировать</button>'
+      + '<span id="importResult" class="import-result"></span></div>';
+
+    modal.classList.remove('hidden');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+    body.querySelector('.modal-close').addEventListener('click', closeModal);
+    body.querySelector('#importRunBtn').addEventListener('click', runImport);
+  }
+
+  async function runImport() {
+    const btn = $('importRunBtn');
+    const out = $('importResult');
+    const mapping = {};
+    document.querySelectorAll('#modalBody select[data-field]').forEach((sel) => {
+      if (sel.value) mapping[sel.dataset.field] = sel.value;
+    });
+    if (!mapping.name) { out.textContent = 'Выберите колонку с названием компании'; return; }
+    btn.disabled = true;
+    out.textContent = 'Импортирую…';
+    try {
+      const fd = new FormData();
+      fd.append('file', pendingImportFile);
+      fd.append('mapping', JSON.stringify(mapping));
+      const res = await fetch('/api/import/run', { method: 'POST', body: fd, credentials: 'same-origin' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'ошибка импорта');
+      let html = '<b>Готово:</b> загружено ' + data.loaded + ' · дублей ' + data.duplicates + ' · ошибок ' + data.errors;
+      if (data.report && data.report.length) {
+        html += '<div class="import-errors"><table><thead><tr><th>стр.</th><th>компания</th><th>причина</th></tr></thead><tbody>'
+          + data.report.slice(0, 8).map((r) => '<tr><td>' + esc(r.row) + '</td><td>' + esc(r.company) + '</td><td>' + esc(r.reason) + '</td></tr>').join('')
+          + '</tbody></table></div>';
+      }
+      html += '<div class="import-actions2"><a class="btn-ghost btn-sm" href="' + esc(data.report_url) + '" target="_blank" rel="noopener">Скачать отчёт об ошибках</a> '
+        + '<button type="button" class="btn-primary btn-sm" id="importUseBtn">Использовать базу</button></div>';
+      out.innerHTML = html;
+      out.querySelector('#importUseBtn').addEventListener('click', () => {
+        state.listFile = data.file;
+        closeModal();
+        const status = $('fileStatus');
+        status.className = 'file-status';
+        status.textContent = '✓ ' + (pendingImportFile ? pendingImportFile.name : '') + ' — ' + data.loaded + ' ' + plural(data.loaded, 'компания', 'компании', 'компаний') + ' загружено';
+        const chips = $('sourceChips');
+        chips.querySelectorAll('.chip-btn').forEach((b) => b.classList.toggle('active', b.dataset.source === 'list'));
+        state.source = 'list';
+      });
+    } catch (err) {
+      out.textContent = '✕ ' + err.message;
+    } finally {
+      btn.disabled = false;
     }
   }
 

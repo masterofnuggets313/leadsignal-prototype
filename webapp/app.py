@@ -23,7 +23,7 @@ import io
 import time
 from urllib.parse import parse_qs, quote
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile  # noqa: E402
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile  # noqa: E402
 from fastapi.responses import (  # noqa: E402
     FileResponse,
     HTMLResponse,
@@ -39,6 +39,7 @@ import store  # noqa: E402
 import runner  # noqa: E402
 from leadgen import icp as icp_mod  # noqa: E402
 from leadgen import tenders as tenders_mod  # noqa: E402
+from leadgen import importer  # noqa: E402
 from leadgen.orchestrator import available_sources, build_plan  # noqa: E402
 from leadgen.pipeline import load_config  # noqa: E402
 
@@ -135,6 +136,85 @@ async def upload_list(file: UploadFile = File(...)) -> dict:
     target = UPLOAD_DIR / f"{stem}-{int(time.time())}.csv"
     target.write_text(text, encoding="utf-8-sig")
     return {"file": target.name, "rows": len(rows), "columns": fields}
+
+
+
+
+@app.post("/api/import/preview")
+async def import_preview(file: UploadFile = File(...)) -> dict:
+    """Колонки файла, авто-сопоставление и первые строки — для формы импорта."""
+    raw = await file.read(UPLOAD_MAX_BYTES + 1)
+    if len(raw) > UPLOAD_MAX_BYTES:
+        raise HTTPException(413, "файл больше 2 МБ — разделите список на части")
+    try:
+        columns, rows = importer.read_table(file.filename or "list.csv", raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {
+        "columns": columns,
+        "mapping": importer.auto_map(columns),
+        "fields": importer.FIELDS,
+        "preview": [{c: r.get(c, "") for c in columns} for r in rows[:5]],
+        "rows": len(rows),
+        "format": (Path(file.filename or "").suffix.lower().lstrip(".") or "csv"),
+    }
+
+
+@app.post("/api/import/run")
+async def import_run(request: Request, file: UploadFile = File(...), mapping: str = Form("{}")) -> dict:
+    """Импорт: проверить, отсеять дубли, сохранить нормализованный CSV и отчёт."""
+    raw = await file.read(UPLOAD_MAX_BYTES + 1)
+    if len(raw) > UPLOAD_MAX_BYTES:
+        raise HTTPException(413, "файл больше 2 МБ — разделите список на части")
+    try:
+        mapping_dict = json.loads(mapping or "{}")
+        if not isinstance(mapping_dict, dict):
+            raise ValueError("mapping должен быть объектом")
+    except ValueError as exc:
+        raise HTTPException(400, f"mapping — некорректный JSON: {exc}")
+    try:
+        result = importer.build_import(
+            file.filename or "list.csv", raw, mapping_dict,
+            existing_keys=store.existing_company_keys(),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    target = UPLOAD_DIR / f"import-{stamp}.csv"
+    target.write_text(importer.rows_to_csv(result["normalized_rows"]), encoding="utf-8-sig")
+    report_target = UPLOAD_DIR / f"import-{stamp}-report.csv"
+    report_target.write_text(importer.report_to_csv(result["report"]), encoding="utf-8-sig")
+
+    import_id = store.add_import(
+        filename=file.filename or "", file=target.name, mapping=mapping_dict,
+        rows=result["rows"], loaded=result["loaded"], duplicates=result["duplicates"],
+        errors=result["errors"], report_file=report_target.name,
+    )
+    return {
+        "id": import_id, "file": target.name, "rows": result["rows"],
+        "loaded": result["loaded"], "duplicates": result["duplicates"],
+        "errors": result["errors"], "report": result["report"][:50],
+        "report_url": f"/api/import/report/{import_id}",
+    }
+
+
+@app.get("/api/import/history")
+def import_history() -> list[dict]:
+    return store.list_imports()
+
+
+@app.get("/api/import/report/{import_id}")
+def import_report(import_id: int) -> FileResponse:
+    record = store.get_import(import_id)
+    if not record:
+        raise HTTPException(404, "импорт не найден")
+    name = record.get("report_file") or ""
+    path = UPLOAD_DIR / name
+    if not name or not path.exists():
+        raise HTTPException(404, "отчёт не найден")
+    return FileResponse(path, media_type="text/csv", filename=f"import-{import_id}-errors.csv")
 
 
 @app.on_event("startup")

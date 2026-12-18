@@ -57,18 +57,38 @@ def _ensure_browser():
             locale="ru-RU",
             viewport={"width": 1366, "height": 900},
         )
-        context.route(
-            "**/*",
-            lambda route: route.abort()
-            if route.request.resource_type in _BLOCKED_TYPES
-            else route.continue_(),
-        )
+        context.route("**/*", _route_handler)
         _state.update(playwright=pw, browser=browser, context=context)
         return browser
     except Exception as exc:  # noqa: BLE001 — браузер может не запуститься по многим причинам
         log.warning("браузер не запустился: %s", exc)
         _state["failed"] = True
         return None
+
+
+def _route_handler(route) -> None:
+    """Проверить адрес запроса ДО того, как браузер в него сходит.
+
+    Проверка конечного URL после page.goto() не спасает: к этому моменту
+    браузер уже мог обратиться к 127.0.0.1 или 169.254.169.254. Поэтому
+    каждый запрос (документ, скрипт, XHR, редирект) проходит netguard.
+    """
+    request = route.request
+    try:
+        if request.resource_type in _BLOCKED_TYPES:
+            return route.abort()
+        url = request.url or ""
+        if url.startswith(("data:", "blob:", "about:", "chrome:")):
+            return route.continue_()
+        from .netguard import check_url
+
+        allowed, why = check_url(url)
+        if not allowed:
+            log.warning("запрос остановлен: %s — %s", url[:80], why)
+            return route.abort()
+        return route.continue_()
+    except Exception:  # noqa: BLE001 — при сбое проверки запрос не пускаем
+        return route.abort()
 
 
 def available() -> bool:

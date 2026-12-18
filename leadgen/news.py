@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 # СМИ (Коммерсант, РБК, Forbes) сюда НЕ входят — они и есть источники новостей.
 NOT_NEWS = {
     "rusprofile.ru", "list-org.com", "audit-it.ru", "zachestnyibiznes.ru", "spark-interfax.ru",
-    "kontur.ru", "nalog.ru", "egrul.nalog.ru", "sbis.ru", "banki.ru", "rbc.ru",
+    "kontur.ru", "nalog.ru", "egrul.nalog.ru", "sbis.ru", "banki.ru",
     "checko.ru", "saby.ru", "companium.ru", "olan.ru", "credinform.ru", "moedelo.org",
     "klerk.ru", "vbr.ru", "1cont.ru", "injust.ru", "synapsenet.ru", "seldon.ru",
     "avito.ru", "ozon.ru", "wildberries.ru", "tiu.ru", "pulscen.ru", "satu.ru",
@@ -50,13 +50,20 @@ def _tokens(name: str) -> list[str]:
     return [w for w in words if w not in LEGAL_FORMS and len(w) >= 3]
 
 
-# Пути, по которым видно, что это статья, а не главная страница или карточка.
-NEWS_PATH_MARKERS = ("/news", "/novosti", "/article", "/press", "/media", "/stati", "/blog")
+# Не статья: картинки, архивы, документы. Раньше здесь был белый список
+# путей (/news, /article...), и он отбрасывал реальные статьи Коммерсанта
+# (/doc/...), РБК (/business/...) и Forbes (/biznes/...). Теперь наоборот:
+# страница-публикация — это любой путь кроме главной и файлов.
+_FILE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".zip", ".rar", ".exe", ".apk")
 
 
 def is_news_url(url: str) -> bool:
     tail = (url.split("//", 1)[-1] if "//" in url else url).lower()
-    return any(marker in tail for marker in NEWS_PATH_MARKERS)
+    path = tail.split("/", 1)[1] if "/" in tail else ""
+    path = path.split("?", 1)[0].split("#", 1)[0].strip("/")
+    if not path:
+        return False
+    return not path.endswith(_FILE_SUFFIXES)
 
 
 # Магазины и блоги — не новости о компании (например, обзор товара).

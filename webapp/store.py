@@ -181,6 +181,18 @@ CREATE TABLE IF NOT EXISTS saved_views (
     created_at TEXT NOT NULL,
     UNIQUE (email, name)
 );
+CREATE TABLE IF NOT EXISTS imports (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename    TEXT DEFAULT '',
+    file        TEXT DEFAULT '',
+    mapping     TEXT DEFAULT '',
+    rows        INTEGER DEFAULT 0,
+    loaded      INTEGER DEFAULT 0,
+    duplicates  INTEGER DEFAULT 0,
+    errors      INTEGER DEFAULT 0,
+    report_file TEXT DEFAULT '',
+    created_at  TEXT DEFAULT ''
+);
 CREATE INDEX IF NOT EXISTS idx_companies_run ON companies(run_id);
 CREATE INDEX IF NOT EXISTS idx_people_company ON people(company_id);
 CREATE INDEX IF NOT EXISTS idx_channels_person ON channels(person_id);
@@ -694,6 +706,54 @@ def list_views(email: str) -> list[dict]:
             "created_at": row["created_at"],
         })
     return out
+
+
+def add_import(filename: str, file: str, mapping: dict, rows: int, loaded: int,
+               duplicates: int, errors: int, report_file: str) -> int:
+    """Записать историю импорта исходной базы."""
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO imports (filename, file, mapping, rows, loaded, duplicates, errors,"
+            " report_file, created_at) VALUES (?,?,?,?,?,?,?,?,datetime('now'))",
+            (filename, file, json.dumps(mapping, ensure_ascii=False), rows, loaded,
+             duplicates, errors, report_file),
+        )
+        return int(cur.lastrowid)
+
+
+def list_imports(limit: int = 20) -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM imports ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_import(import_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM imports WHERE id = ?", (int(import_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def existing_company_keys() -> set[str]:
+    """Ключи уже известных компаний: ИНН, домен или нормализованное название.
+
+    По ним импорт отсеивает дубли: повторная загрузка того же файла не должна
+    плодить компании.
+    """
+    import re as _re
+
+    keys: set[str] = set()
+    with connect() as conn:
+        for row in conn.execute("SELECT inn, domain, name FROM companies"):
+            inn = _re.sub(r"\D", "", row["inn"] or "")
+            if inn:
+                keys.add("inn:" + inn)
+            dom = (row["domain"] or "").strip().lower()
+            if dom:
+                keys.add("site:" + dom)
+            nm = _re.sub(r"[^a-zа-я0-9]+", "", (row["name"] or "").lower())
+            if nm:
+                keys.add("name:" + nm)
+    return keys
 
 
 def delete_view(email: str, view_id: int) -> bool:

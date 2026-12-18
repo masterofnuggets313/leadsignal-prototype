@@ -83,6 +83,43 @@ def progress(run_id: int, text: str) -> None:
     log.info("[run %s] %s", run_id, text)
 
 
+
+def _source_channels(signal) -> list:
+    """Исходные телефоны и почты из загруженной базы — как каналы компании.
+
+    Раньше терялись при импорте: CSV читал только name/site/inn/city/segment,
+    и выгрузка из Контура с готовыми номерами не попадала в обработку.
+    Формат проверяется здесь же; принадлежность — уже в пайплайне.
+    """
+    import re as _re
+
+    from leadgen.models import Channel
+
+    out = []
+    for raw in getattr(signal, "phones", []) or []:
+        value = (raw or "").strip()
+        if not value:
+            continue
+        digits = _re.sub(r"\D", "", value)
+        valid = 10 <= len(digits) <= 11
+        out.append(Channel(
+            kind="phone", value=value, source_kind="import", source_url="",
+            is_valid=valid, guessed=False, strength=1,
+            check_note="исходные данные из загруженной базы" + ("" if valid else "; формат не распознан"),
+        ))
+    for raw in getattr(signal, "emails", []) or []:
+        value = (raw or "").strip()
+        if not value:
+            continue
+        valid = bool(_re.match(r"^[^@\s]+@[^@\s]+\.[A-Za-zА-Яа-я]{2,}$", value))
+        out.append(Channel(
+            kind="email", value=value, source_kind="import", source_url="",
+            is_valid=valid, guessed=False, strength=1,
+            check_note="исходные данные из загруженной базы" + ("" if valid else "; формат не распознан"),
+        ))
+    return out
+
+
 def _enrich_news(run_id: int, cfg: dict) -> int:
     """Новости как повод: свежие публикации о компании (Firecrawl Search).
 
@@ -749,7 +786,7 @@ def collect(
                 # Сайта нет, значит телефона с сайта тоже нет. У компании из
                 # реестра это единственный шанс получить номер: без него в
                 # карточке нечего показывать, кроме названия.
-                contact_channels = pipeline.companium_channels(company, [])
+                contact_channels = _source_channels(signal) + pipeline.companium_channels(company, [])
                 if any(channel.kind == "phone" for channel in contact_channels):
                     phones_total += 1
                 company_id = add_company(
@@ -826,6 +863,9 @@ def collect(
             note = " ".join(
                 part for part in (pipeline.site_note, pipeline.egrul.last_note, pipeline.companium_note) if part
             )
+            source_channels = _source_channels(signal)
+            if source_channels:
+                resolution.company_channels = list(resolution.company_channels or []) + source_channels
             company_id = add_company(
                 run_id,
                 signal,

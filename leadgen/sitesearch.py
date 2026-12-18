@@ -110,9 +110,14 @@ def similarity(name: str, inn: str, text: str, url: str = "") -> tuple[float, li
 
 
 def _fetch_text(url: str, timeout: int = 12) -> str:
+    # Адрес приходит из выдачи поисковика, а не от человека: он может вести
+    # на localhost или внутреннюю сеть. safe_get проверяет каждый редирект
+    # (а не только первый адрес) и режет приватные IP — это закрывает SSRF.
+    from .netguard import safe_get
+
     try:
-        response = requests.get(url, timeout=timeout, headers={"User-Agent": UA})
-        if response.status_code >= 400:
+        response = safe_get(url, timeout=timeout, headers={"User-Agent": UA})
+        if response is None or response.status_code >= 400:
             return ""
         soup = BeautifulSoup(response.text, "html.parser")
         for tag in soup(["script", "style", "noscript"]):

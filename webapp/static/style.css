@@ -417,3 +417,19 @@ details.more[open] summary::before { content: "▾ "; }
 }
 
 .activity-box { background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; font-size: 14px; color: var(--ink); line-height: 1.45; }
+
+.import-head { color: var(--muted); font-size: 13px; margin-bottom: 4px; }
+.import-map { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px 14px; }
+.import-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.import-field.req span { color: var(--ink); font-weight: 600; }
+.import-field select { width: 100%; }
+.import-preview { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+.import-preview table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.import-preview th, .import-preview td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.import-preview th { color: var(--muted); font-weight: 600; }
+.import-actions { display: flex; align-items: center; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
+.import-result { font-size: 13px; color: var(--ink2); }
+.import-errors { margin-top: 10px; max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.import-errors table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.import-errors th, .import-errors td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+.import-actions2 { margin-top: 10px; display: flex; gap: 10px; align-items: center; }
