@@ -314,6 +314,21 @@
     }
   }
 
+  // Верхняя плашка: человеку важен запрос и источник, а не внутренний номер
+  // прогона. Номер остаётся в API и ссылках — в интерфейсе он только мешает.
+  const RUN_SOURCE_LABEL = {
+    msp: 'Реестр ФНС',
+    list: 'Список компаний',
+    tenders: 'Закупки ЕИС',
+    hh: 'Вакансии hh',
+  };
+
+  function runCaption(run) {
+    const source = RUN_SOURCE_LABEL[run.source] || 'Поиск';
+    const query = (run.query || '').trim();
+    return query ? source + ' · ' + query : source;
+  }
+
   // ------------------------------------------------------------ прогон
 
   async function startRun(e) {
@@ -369,7 +384,7 @@
       const data = await api('/api/runs/' + runId);
       const run = data.run;
       state.run = run;
-      $('runLabel').textContent = 'прогон #' + run.id;
+      $('runLabel').textContent = runCaption(run);
       if (run.status === 'running') {
         const pct = parseProgress(run.note);
         setProgress('running', pct === null ? 6 : pct, run.note || '…', 'идёт прогон');
@@ -909,7 +924,7 @@
       if (latest && latest.run) {
         const run = latest.run;
         state.run = run;
-        $('runLabel').textContent = 'прогон #' + run.id;
+        $('runLabel').textContent = runCaption(run);
         if (run.status === 'running') {
           setProgress('running', parseProgress(run.note) || 6, run.note || '…', 'идёт прогон');
           pollRun(run.id);
