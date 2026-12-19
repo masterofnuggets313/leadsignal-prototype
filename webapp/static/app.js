@@ -562,12 +562,21 @@
       ? '<span class="chan-via">· по номеру ' + esc(fmtPhone(ch.source_value)) + '</span>'
       : '';
     const srcHtml = '<div class="chan-source">Откуда: <b>' + esc(src) + '</b>' + via + '</div>';
+    const staleBadge = (ch.is_stale || ch.freshness_status === 'stale')
+      ? '<span class="chan-status st-stale" title="Срок актуальности истёк">устарел</span>'
+      : '';
+    const conflictBadge = (ch.has_conflict || ch.ownership_status === 'conflict' || ch.check_status === 'conflict')
+      ? '<span class="chan-status st-conflict" title="' + esc(ch.conflict_note || 'Противоречие между источниками') + '">противоречие</span>'
+      : '';
     return '<div class="chan-row">'
       + '<span class="chan-kind">' + esc(label) + '</span>'
       + valHtml
       + '<span class="chan-status ' + st.cls + '">' + esc(st.label) + '</span>'
+      + staleBadge
+      + conflictBadge
       + '</div>'
       + srcHtml
+      + (ch.conflict_note ? '<div class="chan-note" style="color:#b91c1c">' + esc(ch.conflict_note) + '</div>' : '')
       + (ch.check_note ? '<div class="chan-note">' + esc(ch.check_note) + '</div>' : '');
   }
 
@@ -634,8 +643,11 @@
       left += '<div class="chan-note">ЛПР не найден — ниже контакты компании.</div>';
     }
     people.forEach((p) => {
+      const linkBadge = p.link_status === 'conflict'
+        ? ' <span class="chan-status st-conflict">противоречие связи</span>'
+        : (p.link_status === 'stale' ? ' <span class="chan-status st-stale">связь устарела</span>' : '');
       left += '<div class="person-head"><span class="avatar">' + esc(initials(p.full_name)) + '</span>'
-        + '<div><div class="pname">' + esc(p.full_name) + '</div>'
+        + '<div><div class="pname">' + esc(p.full_name) + linkBadge + '</div>'
         + '<div class="prole">' + esc(p.role || 'должность не указана') + '</div></div></div>';
       (p.channels || []).forEach((ch) => { left += channelRowHtml(ch); });
       const reasons = String(p.reasons || '').split(';').map((s) => s.trim()).filter(Boolean);
@@ -740,6 +752,19 @@
         + '</details>'
       : '';
 
+    const compEvs = d.company_evidences || [];
+    const evidencesTab = compEvs.length
+      ? '<details class="obs-details">'
+        + '<summary>Доказательства компании (' + esc(compEvs.length) + ')</summary>'
+        + '<div class="obs-list">' + compEvs.map((e) =>
+            '<div class="obs-row"><span class="fk">' + esc(e.fact || 'факт') + ' · ' + esc(e.source_name || '') + '</span>'
+            + '<span class="fv">' + esc(e.quote || e.context || '')
+            + (e.url ? ' <a href="' + esc(e.url) + '" target="_blank" rel="noopener">источник →</a>' : '')
+            + '</span></div>'
+          ).join('') + '</div>'
+        + '</details>'
+      : '';
+
     return '<div class="modal-head"><div><h2>' + esc(d.name) + '</h2>'
       + '<div class="modal-sub">' + esc([
         d.legal_name, d.inn ? 'ИНН ' + d.inn : '', d.ogrn ? 'ОГРН ' + d.ogrn : '', d.industry, d.city || d.region,
@@ -748,7 +773,7 @@
       + scoreHtml
       + '<button type="button" class="modal-close" aria-label="Закрыть">×</button></div>'
       + '<div class="modal-line"></div>'
-      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + history + financeTab + '</div></div>'
+      + '<div class="modal-grid"><div>' + left + '</div><div>' + right + verdict + evidencesTab + history + financeTab + '</div></div>'
       + '<div class="modal-line"></div>'
       + '<div class="modal-actions">' + actions + '</div>';
   }

@@ -30,12 +30,17 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import threading
+import time
 from urllib.parse import urljoin, urlparse
 
 log = logging.getLogger(__name__)
 
 MAX_HOPS = 5
-_dns_cache: dict[str, tuple[bool, str]] = {}
+DNS_TTL = 300
+DNS_CACHE_MAX = 1000
+_dns_cache: dict[str, tuple[float, bool, str]] = {}
+_dns_lock = threading.Lock()
 
 
 def _private(ip: ipaddress._BaseAddress) -> bool:
@@ -68,8 +73,11 @@ def check_url(url: str) -> tuple[bool, str]:
     except ValueError:
         pass
 
-    cached = _dns_cache.get(host)
-    if cached is None:
+    with _dns_lock:
+        cached = _dns_cache.get(host)
+        if cached is not None and time.time() - cached[0] < DNS_TTL:
+            return cached[1], cached[2]
+    if True:
         try:
             infos = socket.getaddrinfo(host, None)
         except socket.gaierror:
@@ -83,9 +91,12 @@ def check_url(url: str) -> tuple[bool, str]:
             if _private(ip):
                 bad = f"ведёт на внутренний адрес {ip}"
                 break
-        cached = (not bad, bad)
-        _dns_cache[host] = cached
-    return cached
+        with _dns_lock:
+            if len(_dns_cache) >= DNS_CACHE_MAX:
+                _dns_cache.clear()
+            _dns_cache[host] = (time.time(), not bad, bad)
+        return not bad, bad
+    return False, "хост не резолвится"
 
 
 def safe_get(url: str, timeout: int = 12, headers: dict | None = None,

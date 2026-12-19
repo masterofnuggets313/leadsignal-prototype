@@ -61,11 +61,13 @@ def search(full_name: str, cfg: dict | None = None, company: str = "") -> dict[s
         data = json.loads(proc.stdout.decode("utf-8", errors="replace") or "{}")
         if not isinstance(data, dict):
             return {}
-        return {
-            str(site): [str(u) for u in (urls or [])]
-            for site, urls in data.items()
-            if str(site) in sites
-        }
+        out: dict[str, list[str]] = {}
+        for site, urls in data.items():
+            name = str(site).lower()
+            if not any(s.lower().split(".")[0] in name for s in sites):
+                continue
+            out[str(site)] = [str(u) for u in (urls or [])]
+        return out
     except Exception as exc:  # noqa: BLE001 — внешний сервис
         log.warning("Maigret не ответил: %s", str(exc)[:160])
         return {}

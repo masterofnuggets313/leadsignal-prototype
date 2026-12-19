@@ -210,10 +210,19 @@ sources:
 
 ---
 
-## Установка
+## Установка (чистая машина)
+
+Проверено на чистом Python 3.11+ и свежем `venv`:
 
 ```bash
+python -m venv .venv
+# Linux / macOS:
+source .venv/bin/activate
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+
 pip install -r requirements.txt
+python tests/run_all.py   # проверка после установки
 ```
 
 ## Запуск

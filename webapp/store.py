@@ -245,6 +245,7 @@ CREATE TABLE IF NOT EXISTS person_companies (
     source      TEXT DEFAULT '',
     confidence  REAL DEFAULT 0,
     actual      INTEGER DEFAULT 1,
+    status      TEXT DEFAULT 'active',
     updated_at  TEXT DEFAULT '',
     UNIQUE(person_id, company_id, role)
 );
@@ -260,7 +261,8 @@ CREATE TABLE IF NOT EXISTS contacts (
     source_url       TEXT DEFAULT '',
     first_seen       TEXT DEFAULT '',
     last_checked     TEXT DEFAULT '',
-    note             TEXT DEFAULT ''
+    note             TEXT DEFAULT '',
+    conflict_note    TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_contacts_value ON contacts(kind, value);
 
@@ -521,6 +523,12 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             ("last_checked_at", "TEXT DEFAULT ''"),
             ("source_value", "TEXT DEFAULT ''"),
         ],
+        "person_companies": [
+            ("status", "TEXT DEFAULT 'active'"),
+        ],
+        "contacts": [
+            ("conflict_note", "TEXT DEFAULT ''"),
+        ],
     }
     for table, columns in additions.items():
         have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -701,6 +709,40 @@ def add_company(run_id: int, signal, profile, party=None, egrul_note: str = "",
                 source_kind=channel.source_kind, source_url=channel.source_url,
                 note=channel.check_note or "",
                 entity_type="company", entity_id=company_id, role="company",
+            )
+            add_evidence(
+                conn, "company", company_id, fact="company_channel",
+                source_name=channel.source_kind or "website",
+                source_type=channel.source_kind or "website",
+                url=channel.source_url or "",
+                quote=f"{channel.kind}: {channel.value}",
+                method="pipeline",
+                match_basis="company_site" if channel.source_url else (channel.source_kind or ""),
+                reliability="confirmed" if channel.is_valid else "probable",
+            )
+        if party and party.inn:
+            add_evidence(
+                conn, "company", company_id, fact="legal_entity",
+                source_name="dadata" if party.confirmed_by_inn else "egrul",
+                source_type="registry",
+                url=f"https://egrul.nalog.ru/?inn={party.inn}",
+                quote=f"{party.short_name or party.name} (ИНН {party.inn}, ОГРН {party.ogrn or '-'})",
+                context=f"Руководитель: {party.director_person or '-'} ({party.director_post or '-'})",
+                method="inn_lookup",
+                match_basis="inn",
+                reliability="confirmed" if party.confirmed_by_inn else "probable",
+            )
+        if signal.sample_vacancy_url or trigger_type:
+            add_evidence(
+                conn, "company", company_id, fact="trigger",
+                source_name=getattr(signal, "source", "") or trigger_type or "signal",
+                source_type="trigger",
+                url=signal.sample_vacancy_url or "",
+                quote=f"{trigger_type or 'повод'}: {signal.company}",
+                method="signal_extract",
+                match_basis="company",
+                reliability="confirmed" if signal.sample_vacancy_url else "probable",
+                published_at=trigger_date or "",
             )
         # Каналы компании попадают в журнал сразу, тем же соединением.
         # Люди добавляются отдельным вызовом из `add_person`: на момент
@@ -930,7 +972,7 @@ def get_import(import_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def existing_company_keys() -> set[str]:
+def existing_company_keys(owner: str = '') -> set[str]:
     """Ключи уже известных компаний: ИНН, домен или нормализованное название.
 
     По ним импорт отсеивает дубли: повторная загрузка того же файла не должна
@@ -939,8 +981,13 @@ def existing_company_keys() -> set[str]:
     import re as _re
 
     keys: set[str] = set()
+    where = " WHERE r.owner = ? OR r.owner = ''" if owner else ""
+    params = (owner,) if owner else ()
     with connect() as conn:
-        for row in conn.execute("SELECT inn, domain, name FROM companies"):
+        for row in conn.execute(
+            "SELECT c.inn, c.domain, c.name FROM companies c JOIN runs r ON c.run_id = r.id" + where,
+            params,
+        ):
             inn = _re.sub(r"\D", "", row["inn"] or "")
             if inn:
                 keys.add("inn:" + inn)
@@ -1223,6 +1270,23 @@ def _best_phone(people: list[dict], company_channels: list[dict]) -> tuple[str, 
     return "", ""
 
 
+def _contacts_meta(conn: sqlite3.Connection, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+    if not pairs:
+        return {}
+    out: dict[tuple[str, str], dict] = {}
+    for kind, value in set(pairs):
+        if not kind or not value:
+            continue
+        row = conn.execute(
+            "SELECT check_status, ownership_status, conflict_note"
+            " FROM contacts WHERE kind = ? AND value = ?",
+            (kind, value),
+        ).fetchone()
+        if row:
+            out[(kind, value)] = dict(row)
+    return out
+
+
 def get_lead(company_id: int) -> dict | None:
     with connect() as conn:
         company = conn.execute(
@@ -1234,19 +1298,43 @@ def get_lead(company_id: int) -> dict | None:
             "SELECT * FROM people WHERE company_id = ? ORDER BY score DESC",
             (company_id,),
         ).fetchall()
-        result_people = []
+        pc_rows = conn.execute(
+            "SELECT person_id, status, actual, source FROM person_companies WHERE company_id = ?",
+            (company_id,),
+        ).fetchall()
+        pc_by_person: dict[int, dict] = {int(r["person_id"]): dict(r) for r in pc_rows}
+        all_channels_by_person: dict[int, list] = {}
+        all_pairs: list[tuple[str, str]] = []
         for person in people:
-            channels = conn.execute(
+            ch_rows = conn.execute(
                 "SELECT * FROM channels WHERE person_id = ?"
                 " ORDER BY is_valid DESC, strength DESC",
                 (person["id"],),
             ).fetchall()
+            all_channels_by_person[int(person["id"])] = ch_rows
+            for c in ch_rows:
+                all_pairs.append((c["kind"], c["value"]))
+        company_channels = conn.execute(
+            "SELECT * FROM company_channels WHERE company_id = ?"
+            " ORDER BY is_valid DESC, strength DESC, id ASC",
+            (company_id,),
+        ).fetchall()
+        for c in company_channels:
+            all_pairs.append((c["kind"], c["value"]))
+        meta_map = _contacts_meta(conn, all_pairs)
+        result_people = []
+        for person in people:
+            channels = all_channels_by_person.get(int(person["id"]), [])
             evidence = conn.execute(
                 "SELECT * FROM evidence WHERE person_id = ?", (person["id"],)
             ).fetchall()
             item = dict(person)
+            pc = pc_by_person.get(int(person["id"])) or {}
+            link_st = pc.get("status") or ("active" if pc.get("actual", 1) else "stale")
+            item["link_status"] = link_st
+            item["link_status_label"] = contact_status.LINK_STATUS_LABELS.get(link_st, link_st)
             item["channels"] = [
-                _decorate(c, "person")
+                _decorate(c, "person", meta_map.get((c["kind"], c["value"])))
                 for c in sorted(
                     channels,
                     key=lambda c: (
@@ -1260,20 +1348,21 @@ def get_lead(company_id: int) -> dict | None:
         status = conn.execute(
             "SELECT value FROM statuses WHERE company_id = ?", (company_id,)
         ).fetchone()
-        company_channels = conn.execute(
-            "SELECT * FROM company_channels WHERE company_id = ?"
-            " ORDER BY is_valid DESC, strength DESC, id ASC",
+        company_evidences = conn.execute(
+            "SELECT * FROM evidences WHERE entity_type = 'company' AND entity_id = ?"
+            " ORDER BY id DESC",
             (company_id,),
         ).fetchall()
     data = dict(company)
     data["people"] = result_people
     data["company_channels"] = [
-        _decorate(c, "company")
+        _decorate(c, "company", meta_map.get((c["kind"], c["value"])))
         for c in sorted(
             company_channels,
             key=lambda c: (contact_status_order(c["kind"]), -int(c["strength"] or 0)),
         )
     ]
+    data["company_evidences"] = [dict(e) for e in company_evidences]
     data.update(tier_mod.classify(result_people, data["company_channels"]))
     # Телефон отдельным полем карточки: это первое, что нужно продавцу, и
     # единственное, без чего лид не работает. Личный номер важнее общего,
@@ -1739,7 +1828,7 @@ def apply_verdicts_to_company(company_id: int, verdicts: dict[tuple[str, str], s
     return (removed, promoted)
 
 
-def base_overview(ttl_days: int = 14) -> dict:
+def base_overview(ttl_days: int = 14, owner: str = '') -> dict:
     """Что уже накоплено в базе — независимо от прогонов.
 
     Нужно, чтобы ответить на вопрос «сколько у нас есть на самом деле»,
@@ -1748,29 +1837,42 @@ def base_overview(ttl_days: int = 14) -> dict:
     `ttl_days` приходит из конфига: цифра «свежих» не должна быть константой,
     иначе при `ttl_days: 30` в интерфейсе останется четырнадцать дней.
     """
+    owner_sql = " AND (r.owner = ? OR r.owner = '')" if owner else ""
+    owner_params = (owner,) if owner else ()
     with connect() as conn:
         # Компании считаются по тому же правилу, что выборка «Из базы»: ключ
         # ИНН, потом домен, потом название, пустые карточки не в счет. Пока
         # здесь считались все строки с названием, строка «В базе» обещала 645
         # компаний, а кнопка отдавала 562.
-        companies = _base_company_count(conn)
+        companies = _base_company_count(conn, owner)
         row = conn.execute(
-            "SELECT COUNT(DISTINCT CASE WHEN domain <> '' THEN py_lower(domain) END) AS domains"
-            " FROM companies"
+            "SELECT COUNT(DISTINCT CASE WHEN c.domain <> '' THEN py_lower(c.domain) END) AS domains"
+            " FROM companies c JOIN runs r ON c.run_id = r.id"
+            " WHERE 1=1" + owner_sql,
+            owner_params,
         ).fetchone()
         people = conn.execute(
-            "SELECT COUNT(DISTINCT py_lower(full_name)) AS people FROM people"
+            "SELECT COUNT(DISTINCT py_lower(p.full_name)) AS people FROM people p"
+            " JOIN companies c ON p.company_id = c.id JOIN runs r ON c.run_id = r.id"
+            " WHERE 1=1" + owner_sql,
+            owner_params,
         ).fetchone()
         contacts = conn.execute(
             # strength >= 2, а не is_valid: is_valid=1 значит «проверка не
             # провалилась», и под это подпадают каналы, где совпало только
             # ФИО. Подтверждён — это когда проверка ответила «да».
             "SELECT COUNT(DISTINCT kind || '|' || lower(ltrim(value, '@'))) AS contacts"
-            " FROM channels WHERE is_valid = 1 AND guessed = 0 AND strength >= 2"
+            " FROM channels ch JOIN people p ON ch.person_id = p.id"
+            " JOIN companies c ON p.company_id = c.id JOIN runs r ON c.run_id = r.id"
+            " WHERE ch.is_valid = 1 AND ch.guessed = 0 AND ch.strength >= 2" + owner_sql,
+            owner_params,
         ).fetchone()
         probable = conn.execute(
             "SELECT COUNT(DISTINCT kind || '|' || lower(ltrim(value, '@'))) AS contacts"
-            " FROM channels WHERE is_valid = 1 AND guessed = 0 AND strength = 1"
+            " FROM channels ch JOIN people p ON ch.person_id = p.id"
+            " JOIN companies c ON p.company_id = c.id JOIN runs r ON c.run_id = r.id"
+            " WHERE ch.is_valid = 1 AND ch.guessed = 0 AND ch.strength = 1" + owner_sql,
+            owner_params,
         ).fetchone()
         fresh = conn.execute(
             "SELECT COUNT(DISTINCT py_lower(c.domain)) AS domains FROM companies c"
@@ -1779,8 +1881,8 @@ def base_overview(ttl_days: int = 14) -> dict:
             # localtime: created_at пишется локальным временем через _now(),
             # а datetime('now') без флага отдает UTC. На UTC+5 граница окна
             # сдвигалась на пять часов, и «свежих» могло стать на день больше.
-            "   AND r.created_at >= datetime('now', 'localtime', ?)",
-            (f"-{int(ttl_days)} days",),
+            "   AND r.created_at >= datetime('now', 'localtime', ?)" + owner_sql,
+            (f"-{int(ttl_days)} days",) + owner_params,
         ).fetchone()
     return {
         "companies": companies,
@@ -1812,7 +1914,8 @@ def _row_matches(row, tokens: list[str]) -> bool:
     return any(token in haystack for token in tokens)
 
 
-def _decorate(channel, level: str = "person") -> dict:
+def _decorate(channel, level: str = "person",
+              contact_meta: dict | None = None) -> dict:
     """Строка канала → словарь с человекочитаемым статусом.
 
     Статус считается здесь, а не в SQL, потому что он зависит от даты
@@ -1824,8 +1927,22 @@ def _decorate(channel, level: str = "person") -> dict:
     item["status_label"] = contact_status.STATUS_LABELS[item["status"]]
     item["reason"] = contact_status.explain(item, level)
     item["is_stale"] = contact_status.is_stale(item)
+    item["freshness_status"] = contact_status.freshness_status(item)
+    item["freshness_label"] = contact_status.FRESHNESS_LABELS[item["freshness_status"]]
     item["age_days"] = contact_status.age_days(item)
     item["ttl_days"] = contact_status.ttl_days(item)
+    meta = contact_meta or {}
+    item["check_status"] = meta.get("check_status") or item.get("check_status") or "unchecked"
+    item["ownership_status"] = meta.get("ownership_status") or item.get("ownership_status") or "unknown"
+    item["ownership_label"] = contact_status.OWNERSHIP_LABELS.get(item["ownership_status"], item["ownership_status"])
+    item["conflict_note"] = meta.get("conflict_note") or ""
+    item["has_conflict"] = (
+        item["ownership_status"] == "conflict" or item["check_status"] == "conflict"
+    )
+    if item["check_status"] == "stale" and not item["is_stale"]:
+        item["is_stale"] = True
+        item["freshness_status"] = "stale"
+        item["freshness_label"] = contact_status.FRESHNESS_LABELS["stale"]
     if (item.get("kind") or "") == "phone":
         item["pretty"] = phones.pretty(item.get("value") or "")
         item["phone_kind"] = phones.kind_label(item.get("value") or "")
@@ -2055,7 +2172,7 @@ def contact_status_order(kind: str) -> int:
     return CHANNEL_ORDER.get(kind or "", 99)
 
 
-def _base_company_count(conn: sqlite3.Connection) -> int:
+def _base_company_count(conn: sqlite3.Connection, owner: str = '') -> int:
     """Сколько карточек в накопленной базе — по тому же правилу, что выборка.
 
     Пустые карточки не считаем: выборка их выбрасывает, а карточка без людей
@@ -2068,10 +2185,12 @@ def _base_company_count(conn: sqlite3.Connection) -> int:
         f"SELECT COUNT(*) FROM ("
         f"  SELECT {expr} AS k FROM companies c JOIN runs r ON c.run_id = r.id"
         "   WHERE r.status = 'done'"
+        + (" AND (r.owner = ? OR r.owner = '')" if owner else "") +
         "     AND c.id IN (SELECT company_id FROM people"
         "                  UNION SELECT company_id FROM company_channels)"
         "   GROUP BY k"
-        ")"
+        ")",
+        (owner,) if owner else (),
     ).fetchone()
     return int(row[0] or 0) if row else 0
 
@@ -2453,15 +2572,31 @@ TIER_SORT = {"Горячий": 0, "Тёплый": 1, "Холодный": 2, "Н�
 
 def link_person_company(conn, person_id: int, company_id: int, role: str = "",
                         link_type: str = "works", source: str = "",
-                        confidence: float = 0.0, actual: int = 1) -> None:
+                        confidence: float = 0.0, actual: int = 1,
+                        status: str = "") -> None:
+    act = 1 if actual else 0
+    resolved_status = status
+    if not resolved_status:
+        existing = conn.execute(
+            "SELECT actual, source, status FROM person_companies"
+            " WHERE person_id = ? AND company_id = ? AND role = ?",
+            (person_id, company_id, role or ""),
+        ).fetchone()
+        if existing and int(existing["actual"]) != act and (existing["source"] or "") != (source or ""):
+            resolved_status = "conflict"
+        elif existing and existing["status"] == "conflict" and (existing["source"] or "") != (source or ""):
+            resolved_status = "conflict"
+        else:
+            resolved_status = "active" if act else "stale"
     conn.execute(
         "INSERT INTO person_companies (person_id, company_id, role, link_type, source,"
-        " confidence, actual, updated_at) VALUES (?,?,?,?,?,?,?,datetime('now'))"
+        " confidence, actual, status, updated_at) VALUES (?,?,?,?,?,?,?,?,datetime('now'))"
         " ON CONFLICT(person_id, company_id, role) DO UPDATE SET"
         " link_type=excluded.link_type, source=excluded.source,"
-        " confidence=excluded.confidence, actual=excluded.actual, updated_at=datetime('now')",
+        " confidence=excluded.confidence, actual=excluded.actual,"
+        " status=excluded.status, updated_at=datetime('now')",
         (person_id, company_id, role or "", link_type or "works", source or "",
-         round(float(confidence or 0), 3), 1 if actual else 0),
+         round(float(confidence or 0), 3), act, resolved_status),
     )
 
 
@@ -2474,17 +2609,50 @@ def add_contact(conn, kind: str, raw_value: str, value: str,
 
     Один и тот же номер может принадлежать человеку и компании — строка
     контакта одна, а связей несколько (contact_links).
+    Фиксирует конфликты источников: два разных человека-владельца или
+    противоречивые статусы проверки (format_ok vs invalid).
     """
-    row = conn.execute("SELECT id FROM contacts WHERE kind = ? AND value = ?",
-                       (kind, value)).fetchone()
+    row = conn.execute(
+        "SELECT id, check_status, ownership_status, source_kind, conflict_note"
+        " FROM contacts WHERE kind = ? AND value = ?",
+        (kind, value),
+    ).fetchone()
     if row:
         contact_id = int(row["id"])
-        conn.execute("UPDATE contacts SET last_checked = datetime('now') WHERE id = ?", (contact_id,))
+        new_check = row["check_status"] or "unchecked"
+        new_owner = row["ownership_status"] or "unknown"
+        conflict_note = row["conflict_note"] or ""
+        if ({new_check, check_status} == {"format_ok", "invalid"}):
+            new_check = "conflict"
+            conflict_note = (
+                f"противоречие проверки: {row['source_kind'] or '?'}={row['check_status']}"
+                f" vs {source_kind or '?'}={check_status}"
+            )
+        elif check_status in ("format_ok", "invalid", "stale") and new_check == "unchecked":
+            new_check = check_status
+        if entity_type == "person" and entity_id and (role or "owner") == "owner":
+            other = conn.execute(
+                "SELECT entity_id FROM contact_links"
+                " WHERE contact_id = ? AND entity_type = 'person' AND entity_id != ? AND role = 'owner'",
+                (contact_id, int(entity_id)),
+            ).fetchone()
+            if other:
+                new_owner = "conflict"
+                conflict_note = (
+                    f"противоречие принадлежности: разные люди ({other['entity_id']} и {int(entity_id)})"
+                )
+        if new_owner != "conflict" and ownership_status == "confirmed" and new_owner in ("unknown", "unconfirmed"):
+            new_owner = "confirmed"
+        conn.execute(
+            "UPDATE contacts SET last_checked = datetime('now'),"
+            " check_status = ?, ownership_status = ?, conflict_note = ? WHERE id = ?",
+            (new_check, new_owner, conflict_note, contact_id),
+        )
     else:
         cur = conn.execute(
             "INSERT INTO contacts (kind, raw_value, value, check_status, ownership_status,"
-            " source_kind, source_url, first_seen, last_checked, note)"
-            " VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'),?)",
+            " source_kind, source_url, first_seen, last_checked, note, conflict_note)"
+            " VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'),?,'')",
             (kind, raw_value or value, value, check_status, ownership_status,
              source_kind, source_url, note or ""),
         )
@@ -2496,6 +2664,27 @@ def add_contact(conn, kind: str, raw_value: str, value: str,
             (contact_id, entity_type, int(entity_id), role or "owner"),
         )
     return contact_id
+
+
+def mark_stale_contacts(conn) -> dict[str, int]:
+    """Пометить устаревшие контакты и неактуальные связи person_companies."""
+    rows = conn.execute(
+        "SELECT id, kind, source_kind, last_checked, first_seen, check_status FROM contacts"
+        " WHERE check_status NOT IN ('invalid', 'conflict', 'stale')"
+    ).fetchall()
+    stale_contacts = 0
+    for r in rows:
+        stamp = r["last_checked"] or r["first_seen"] or ""
+        ttl = contact_status.TTL_DAYS.get(r["source_kind"] or "", contact_status.DEFAULT_TTL)
+        age = contact_status.days_since(stamp)
+        if age is not None and age > ttl:
+            conn.execute("UPDATE contacts SET check_status = 'stale' WHERE id = ?", (r["id"],))
+            stale_contacts += 1
+    cur = conn.execute(
+        "UPDATE person_companies SET status = 'stale'"
+        " WHERE actual = 0 AND status NOT IN ('stale', 'conflict')"
+    )
+    return {"contacts": stale_contacts, "links": int(cur.rowcount or 0)}
 
 
 def add_evidence(conn, entity_type: str, entity_id: int, fact: str = "",
@@ -2844,6 +3033,19 @@ def add_news_publication(company_id: int, run_id: int | None, title: str, url: s
             "SELECT id FROM news_publications WHERE company_id = ? AND url = ?",
             (int(company_id), url or ""),
         ).fetchone()
+        if url:
+            dup = conn.execute(
+                "SELECT id FROM evidences WHERE entity_type = 'company' AND entity_id = ? AND fact = 'news' AND url = ?",
+                (int(company_id), url),
+            ).fetchone()
+            if not dup:
+                add_evidence(
+                    conn, "company", int(company_id), fact="news",
+                    source_name=source or "news", source_type="news",
+                    url=url, quote=title or "", context=snippet or "",
+                    method="news_search", match_basis="company_name",
+                    reliability="probable", published_at=published_at or "",
+                )
         return int(row["id"]) if row else 0
 
 

@@ -45,6 +45,25 @@ STATUS_LABELS = {
     "rejected": "отклонён",
 }
 
+FRESHNESS_LABELS = {
+    "fresh": "актуален",
+    "stale": "устарел",
+    "unknown": "дата не задана",
+}
+
+OWNERSHIP_LABELS = {
+    "confirmed": "подтверждён",
+    "unconfirmed": "не подтверждён",
+    "unknown": "неизвестно",
+    "conflict": "противоречие",
+}
+
+LINK_STATUS_LABELS = {
+    "active": "активна",
+    "stale": "устарела",
+    "conflict": "противоречие",
+}
+
 # Формулировки, которыми verify.py сообщает «этого точно нет». Отличать их от
 # «не смог проверить» обязательно: первое — факт, второе — отсутствие факта.
 _NEGATIVE_MARKERS = (
@@ -116,6 +135,14 @@ def is_stale(channel) -> bool:
     """Истёк ли срок. Нет дат — не считаем просроченным, но и не хвалим."""
     age = age_days(channel)
     return age is not None and age > ttl_days(channel)
+
+
+def freshness_status(channel) -> str:
+    """Независимый статус актуальности: fresh / stale / unknown."""
+    age = age_days(channel)
+    if age is None:
+        return "unknown"
+    return "stale" if age > ttl_days(channel) else "fresh"
 
 
 def _negative(note: str) -> bool:

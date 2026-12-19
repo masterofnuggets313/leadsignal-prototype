@@ -41,6 +41,7 @@ MIN_PASSWORD = 8
 
 # Файл секрета лежит рядом с базой и не попадает в git: он в .gitignore
 # вместе с остальными локальными данными.
+_FALLBACK_SECRET: bytes | None = None
 SECRET_PATH = Path(__file__).resolve().parent / "session.key"
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -71,12 +72,16 @@ def _secret() -> bytes:
             return SECRET_PATH.read_bytes()
     except OSError as exc:
         log.warning("auth: не прочитал ключ сессии: %s", exc)
+    global _FALLBACK_SECRET
+    if _FALLBACK_SECRET is not None:
+        return _FALLBACK_SECRET
     value = secrets.token_bytes(32)
     try:
         SECRET_PATH.write_bytes(value)
         os.chmod(SECRET_PATH, 0o600)
     except OSError as exc:
         log.warning("auth: не сохранил ключ сессии: %s", exc)
+        _FALLBACK_SECRET = value
     return value
 
 

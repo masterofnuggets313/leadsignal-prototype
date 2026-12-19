@@ -103,13 +103,15 @@ UPLOAD_MAX_BYTES = 2 * 1024 * 1024
 
 
 @app.post("/api/list/upload")
-async def upload_list(file: UploadFile = File(...)) -> dict:
+async def upload_list(request: Request, file: UploadFile = File(...)) -> dict:
     """Принять CSV клиента: name, site, inn, city, segment, roles.
 
     Обязательна только name — остальное подтянется обходом сайта и ЕГРЮЛ.
     Файл кладётся в data/uploads и живёт рядом с остальными данными: так его
     видит прогон, и так он переживает перезапуск сервиса.
     """
+    if not (file.filename or "").lower().endswith(".csv"):
+        raise HTTPException(400, "нужен CSV-файл")
     raw = await file.read(UPLOAD_MAX_BYTES + 1)
     if len(raw) > UPLOAD_MAX_BYTES:
         raise HTTPException(413, "файл больше 2 МБ — разделите список на части")
@@ -135,6 +137,7 @@ async def upload_list(file: UploadFile = File(...)) -> dict:
     stem = "".join(ch for ch in Path(file.filename or "list").stem if ch.isalnum() or ch in "-_")[:40] or "list"
     target = UPLOAD_DIR / f"{stem}-{int(time.time())}.csv"
     target.write_text(text, encoding="utf-8-sig")
+    _audit(request, "list.upload", "import", 0, f"{file.filename}: rows={len(rows)}")
     return {"file": target.name, "rows": len(rows), "columns": fields}
 
 
@@ -175,7 +178,7 @@ async def import_run(request: Request, file: UploadFile = File(...), mapping: st
     try:
         result = importer.build_import(
             file.filename or "list.csv", raw, mapping_dict,
-            existing_keys=store.existing_company_keys(),
+            existing_keys=store.existing_company_keys(_email(request)),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -354,7 +357,10 @@ async def login_submit(request: Request):
         samesite="lax",
         # Secure включается только на https: иначе локальный запуск по
         # http перестанет пускать, а браузер молча выбросит куку.
-        secure=request.url.scheme == "https",
+        secure=(
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+        ),
         path="/",
     )
     return response
@@ -600,7 +606,7 @@ def _attachment_name(query: str, ext: str = ".csv") -> str:
 
 
 @app.get("/api/base")
-def base_state() -> dict:
+def base_state(request: Request) -> dict:
     """Что уже накоплено в базе — без привязки к конкретному прогону.
 
     Отвечает на вопрос «сколько у нас есть на самом деле»: строк в таблице
@@ -608,7 +614,7 @@ def base_state() -> dict:
     """
     base_cfg = (load_config().get("base") or {})
     ttl_days = int(base_cfg.get("ttl_days", 14)) if base_cfg.get("enabled", True) else 0
-    data = store.base_overview(ttl_days=ttl_days or 14)
+    data = store.base_overview(ttl_days=ttl_days or 14, owner=_email(request))
     data["ttl_days"] = ttl_days
     return data
 
@@ -709,7 +715,9 @@ def export_xlsx_base(request: Request, query: str = "", limit: int = 500, run_id
 def export_selected_xlsx(payload: ExportSelected, request: Request) -> Response:
     """XLSX ровно по выбранным на экране строкам."""
     ids = [int(i) for i in payload.ids if int(i) > 0][:5000]
-    content = store.export_xlsx(ids=ids, limit=max(len(ids), 1), owner=_email(request)) if ids else store.export_xlsx(limit=1)
+    if not ids:
+        raise HTTPException(400, "нет выбранных строк")
+    content = store.export_xlsx(ids=ids, limit=max(len(ids), 1), owner=_email(request))
     _audit(request, "export.selected.xlsx", "base", len(ids), f"ids={len(ids)}")
     return Response(
         content=content,
@@ -774,12 +782,14 @@ def delete_view(view_id: int, request: Request) -> dict:
 
 
 @app.post("/api/verdicts")
-def save_verdict(payload: VerdictRequest) -> JSONResponse:
+def save_verdict(payload: VerdictRequest, request: Request) -> JSONResponse:
     """Ручное решение по каналу: «тот» или «не тот».
 
     Нужно, чтобы работа не делалась дважды: «не тот» больше не показывается,
     «тот» поднимается до подтверждённого.
     """
+    if payload.company_id and not store.run_visible(payload.company_id, _email(request)):
+        raise HTTPException(404, "компания не найдена")
     try:
         store.save_verdict(
             payload.kind, payload.value, payload.verdict,
@@ -796,6 +806,8 @@ def save_verdict(payload: VerdictRequest) -> JSONResponse:
         removed, promoted = store.apply_verdicts_to_company(
             payload.company_id, store.get_verdicts()
         )
+    _audit(request, "verdict.save", "company", payload.company_id or 0,
+           f"{payload.verdict}:{payload.kind}")
     return JSONResponse(
         {"ok": True, "verdict": payload.verdict, "removed": removed, "promoted": promoted}
     )
@@ -814,11 +826,14 @@ def list_verdicts() -> dict:
 
 
 @app.post("/api/leads/{company_id}/status")
-def update_status(company_id: int, payload: StatusRequest) -> JSONResponse:
+def update_status(company_id: int, payload: StatusRequest, request: Request) -> JSONResponse:
+    if not store.run_visible(company_id, _email(request)):
+        raise HTTPException(404, "компания не найдена")
     try:
         store.set_status(company_id, payload.value)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    _audit(request, "status.update", "company", company_id, payload.value)
     return JSONResponse({"ok": True, "status": payload.value})
 
 

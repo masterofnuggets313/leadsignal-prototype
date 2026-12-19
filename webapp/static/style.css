@@ -361,6 +361,8 @@ details.more[open] summary::before { content: "▾ "; }
 }
 .st-ok { background: var(--green-soft); color: var(--green); }
 .st-wait { background: var(--surface); color: var(--muted); }
+.st-stale { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+.st-conflict { background: rgba(239, 68, 68, 0.14); color: #b91c1c; }
 .st-bad { background: var(--accent-soft); color: var(--accent); }
 .chan-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
