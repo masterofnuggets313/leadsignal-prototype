@@ -293,3 +293,31 @@ def report_to_csv(report: list[dict[str, str]]) -> str:
     for item in report:
         writer.writerow(item)
     return buffer.getvalue()
+
+
+from urllib.parse import urlsplit
+_SITE_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SITE_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
+
+
+def normalize_site_host(value: str) -> str:
+    """Host only, no DNS or requests; paths, tokens and fragment are not targets."""
+    raw = (value or "").strip()
+    if not raw or len(raw) > 2048 or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+        return ""
+    try:
+        url = urlsplit(raw if "://" in raw else "https://" + raw)
+        if url.scheme not in {"http", "https"} or not url.netloc or "@" in url.netloc:
+            return ""
+        if url.port is not None and url.port != (443 if url.scheme == "https" else 80):
+            return ""
+        hostname = (url.hostname or "").rstrip(".")
+        host = hostname.encode("idna").decode("ascii").lower()
+    except (ValueError, UnicodeError):
+        return ""
+    labels = host.split(".")
+    if len(host) > 253 or len(labels) < 2 or not _SITE_TLD.fullmatch(labels[-1]):
+        return ""
+    if labels[-1] in {"local", "localhost", "internal", "lan", "home", "corp"}:
+        return ""
+    return host if all(_SITE_LABEL.fullmatch(label) for label in labels) else ""

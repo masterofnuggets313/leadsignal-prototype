@@ -1,0 +1,9 @@
+# Corporate website discovery pilot V2
+
+This standalone, opt-in operator tool searches for candidate corporate websites only. It is not connected to the web application, queue or default pipeline. It does not collect personal contacts, discover accounts or automatically approve domains. It submits a normalized corporate legal name and optional validated city/region only; no INN, person, address or contact is sent to the search provider. Candidates require a separate corporate identity review.
+
+This branch is a source-only experimental subset, not a production deployment snapshot. It requires an authorized LeadSignal database with the compatible settled-card, corporate identity and discovery schema; a private existing attempt journal; explicit owner/run scoping; and a strictly bounded free-credit plan. The historical master application lacks these newer operational schemas. No migration or live data is included. Do not initialize a new journal against previously attempted entities, bypass restrictions, or use this branch to operate a production instance without verifying compatibility and operational authorization.
+
+A dry-run plan is the default. Review the exact eligible scope and fingerprint. Execution requires explicit `--execute`, matching `--expect-plan-sha256`, and `--attest-free-no-charge`. The tool stops rather than retrying failures or exhausted/uncertain quotas. Credentials must remain outside source control, supplied by the existing environment. Output manifests and journals are private and must not be published. Never pass production identifiers or credentials as documentation examples.
+
+Offline verification: `python -B -m unittest -q test_firecrawl_corporate_pilot` uses synthetic SQLite fixtures and a mocked provider, no live requests. No verified uplift in live company identity is implied by these tests.
